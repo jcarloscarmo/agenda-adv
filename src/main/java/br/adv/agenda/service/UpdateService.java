@@ -23,7 +23,7 @@ import java.util.function.DoubleConsumer;
  */
 public class UpdateService {
 
-    public static final String CURRENT_VERSION = "1.0.1";
+    public static final String CURRENT_VERSION = "2.0.0";
     public static final String GITHUB_REPO = "jcarloscarmo/agenda-adv";
     public static final String GITHUB_API_LATEST_RELEASE =
             "https://api.github.com/repos/" + GITHUB_REPO + "/releases/latest";
@@ -198,14 +198,14 @@ public class UpdateService {
                         + "timeout /t 2 /nobreak >nul\r\n"
                         + "taskkill /F /IM AgendaAdv.exe >nul 2>&1\r\n"
                         + "timeout /t 1 /nobreak >nul\r\n"
-                        + "if exist \"" + appRoot.resolve("app").resolve("agenda-adv-javafx-1.0.0.jar").toAbsolutePath() + "\" (\r\n"
-                        + "  copy /Y \"" + downloadedFile.toAbsolutePath() + "\" \"" + appRoot.resolve("app").resolve("agenda-adv-javafx-1.0.0.jar").toAbsolutePath() + "\" >nul\r\n"
+                        + "for %%F in (\"" + appRoot.resolve("app").toAbsolutePath() + "\\agenda-adv-javafx-*.jar\") do (\r\n"
+                        + "  copy /Y \"" + downloadedFile.toAbsolutePath() + "\" \"%%~fF\" >nul\r\n"
                         + ")\r\n"
-                        + "if exist \"AgendaAdv\\app\\agenda-adv-javafx-1.0.0.jar\" (\r\n"
-                        + "  copy /Y \"" + downloadedFile.toAbsolutePath() + "\" \"AgendaAdv\\app\\agenda-adv-javafx-1.0.0.jar\" >nul\r\n"
+                        + "for %%F in (\"AgendaAdv\\app\\agenda-adv-javafx-*.jar\") do (\r\n"
+                        + "  copy /Y \"" + downloadedFile.toAbsolutePath() + "\" \"%%~fF\" >nul\r\n"
                         + ")\r\n"
-                        + "if exist \"app\\agenda-adv-javafx-1.0.0.jar\" (\r\n"
-                        + "  copy /Y \"" + downloadedFile.toAbsolutePath() + "\" \"app\\agenda-adv-javafx-1.0.0.jar\" >nul\r\n"
+                        + "for %%F in (\"app\\agenda-adv-javafx-*.jar\") do (\r\n"
+                        + "  copy /Y \"" + downloadedFile.toAbsolutePath() + "\" \"%%~fF\" >nul\r\n"
                         + ")\r\n"
                         + "echo Atualizacao concluida com sucesso! Reiniciando AgendaAdv...\r\n"
                         + "if exist \"" + appRoot.resolve("AgendaAdv.exe").toAbsolutePath() + "\" (\r\n"

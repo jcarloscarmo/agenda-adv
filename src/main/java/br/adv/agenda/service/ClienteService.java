@@ -4,8 +4,10 @@ import br.adv.agenda.db.DatabaseManager;
 import br.adv.agenda.model.AvisoCliente;
 import br.adv.agenda.model.ClienteRecord;
 import br.adv.agenda.model.ColunaDinamica;
+import br.adv.agenda.model.CredencialCliente;
 import br.adv.agenda.model.HistoricoEdicao;
 import br.adv.agenda.model.HistoricoVisita;
+import br.adv.agenda.model.TagCliente;
 import br.adv.agenda.security.FieldEncryptionService;
 import br.adv.agenda.security.JwtJweTokenService;
 import br.adv.agenda.util.AppDiagnostics;
@@ -20,14 +22,20 @@ import java.sql.Statement;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
 /**
- * Serviço Principal de Negócio, Persistência Criptografada (AES-256-GCM + SQLCipher),
- * Gestão de Colunas Dinâmicas (com coluna padrão "Observações") e Motor de Avisos/Alertas Agendados.
+ * Serviço Principal de Negócio do AgendaAdv Open Source (v2.0):
+ * - Persistência Criptografada (AES-256-GCM + SQLCipher)
+ * - Cofre de Múltiplas Credenciais por Cliente (1:N)
+ * - Etiquetas / Tags Coloridas (N:N)
+ * - Colunas Personalizadas Dinâmicas (incluindo "Observações")
+ * - Motor de Alertas Agendados e Histórico de Auditoria
+ * - Gerador de Dados Fictícios de Demonstração (Modo Demo)
  */
 public class ClienteService {
 
@@ -36,24 +44,18 @@ public class ClienteService {
     private final DatabaseManager dbManager;
     private final FieldEncryptionService crypto;
     private final JwtJweTokenService tokenService;
-    private final ExcelService excelService;
     private final ObjectMapper objectMapper = new ObjectMapper();
 
     public ClienteService(DatabaseManager dbManager,
                           FieldEncryptionService crypto,
-                          JwtJweTokenService tokenService,
-                          ExcelService excelService) {
+                          JwtJweTokenService tokenService) {
         this.dbManager = dbManager;
         this.crypto = crypto;
         this.tokenService = tokenService;
-        this.excelService = excelService;
-        ensureSeedLoaded();
         ensureDefaultObservacoesColumn();
+        ensureDefaultTags();
     }
 
-    /**
-     * Garante que a coluna padrão "Observações" (Tipo TEXTO) exista sempre por padrão no sistema.
-     */
     private void ensureDefaultObservacoesColumn() {
         String checkSql = "SELECT COUNT(*) FROM colunas_dinamicas WHERE chave_json = ? OR LOWER(titulo_exibicao) = 'observações' OR LOWER(titulo_exibicao) = 'observacoes';";
         try (Connection conn = dbManager.getConnection();
@@ -64,7 +66,6 @@ public class ClienteService {
                     return;
                 }
             }
-
             String insertSql = """
                 INSERT INTO colunas_dinamicas (
                     chave_json, titulo_exibicao, tipo_dado, opcoes_lista_json,
@@ -81,86 +82,56 @@ public class ClienteService {
         }
     }
 
-    private void ensureSeedLoaded() {
+    private void ensureDefaultTags() {
         try (Connection conn = dbManager.getConnection();
              Statement stmt = conn.createStatement();
-             ResultSet rs = stmt.executeQuery("SELECT COUNT(*) FROM clientes;")) {
+             ResultSet rs = stmt.executeQuery("SELECT COUNT(*) FROM tags;")) {
             if (rs.next() && rs.getInt(1) > 0) {
                 return;
             }
-        } catch (Exception e) {
-            throw AppDiagnostics.illegalState("ERR-CLI-SEEDCHECK-02",
-                    "Erro ao verificar contagem inicial da tabela 'clientes' no banco SQLite", e);
-        }
-
-        List<ClienteRecord> seedRecords = excelService.loadSeedRecords();
-        insertBatchInternal(seedRecords);
-    }
-
-    private void insertBatchInternal(List<ClienteRecord> records) {
-        String sql = """
-            INSERT INTO clientes (
-                nome_enc, cpf_formatado_enc, cpf_hmac_index, senha_gov_enc,
-                pagina_agenda, mes_agenda, ordem_pagina, status_carimbo, ultima_visita,
-                nome_original_enc, cpf_original_enc, senha_gov_original_enc,
-                custom_fields_enc, record_signature_hmac, criado_em, editado_em
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-        """;
-
-        try (Connection conn = dbManager.getConnection()) {
-            conn.setAutoCommit(false);
+            String[][] defaults = {
+                    {"Previdenciário", "#2563eb"},
+                    {"Trabalhista", "#059669"},
+                    {"Cível", "#7c3aed"},
+                    {"Prioritário", "#dc2626"},
+                    {"Aguardando Docs", "#d97706"}
+            };
+            String sql = "INSERT OR IGNORE INTO tags (nome, cor_hex) VALUES (?, ?);";
             try (PreparedStatement ps = conn.prepareStatement(sql)) {
-                String nowStr = LocalDateTime.now().toString();
-                for (ClienteRecord rec : records) {
-                    String cpfFmt = CpfValidator.formatCpf(rec.getCpfFormatado());
-                    String cpfNum = CpfValidator.extractDigits(cpfFmt);
-                    String hmacIdx = crypto.computeBlindIndex(cpfNum);
-                    String sig = crypto.computeRecordSignature(
-                            rec.getNome(), cpfNum, rec.getSenhaGov(), rec.getPaginaAgenda(), rec.getStatusCarimbo());
-                    String customJson = objectMapper.writeValueAsString(rec.getCustomFields());
-
-                    ps.setString(1, crypto.encrypt(rec.getNome()));
-                    ps.setString(2, crypto.encrypt(cpfFmt));
-                    ps.setString(3, hmacIdx);
-                    ps.setString(4, crypto.encrypt(rec.getSenhaGov()));
-                    ps.setString(5, rec.getPaginaAgenda());
-                    ps.setString(6, rec.getMesAgenda());
-                    ps.setInt(7, rec.getOrdemPagina());
-                    ps.setString(8, rec.getStatusCarimbo());
-                    ps.setString(9, rec.getUltimaVisita() != null ? rec.getUltimaVisita().toString() : null);
-                    ps.setString(10, crypto.encrypt(rec.getNomeOriginal()));
-                    ps.setString(11, crypto.encrypt(rec.getCpfOriginal()));
-                    ps.setString(12, crypto.encrypt(rec.getSenhaGovOriginal()));
-                    ps.setString(13, crypto.encrypt(customJson));
-                    ps.setString(14, sig);
-                    ps.setString(15, nowStr);
-                    ps.setString(16, rec.getEditadoEm() != null ? rec.getEditadoEm().toString() : null);
+                for (String[] pair : defaults) {
+                    ps.setString(1, pair[0]);
+                    ps.setString(2, pair[1]);
                     ps.addBatch();
                 }
                 ps.executeBatch();
-                conn.commit();
-            } catch (Exception e) {
-                conn.rollback();
-                throw e;
-            } finally {
-                conn.setAutoCommit(true);
             }
         } catch (Exception e) {
-            throw AppDiagnostics.illegalState("ERR-CLI-SEEDBATCH-03",
-                    "Erro ao realizar carga inicial criptografada dos clientes no banco SQLite", e);
+            AppDiagnostics.logWarning("ERR-CLI-DEFAULTTAGS-02",
+                    "Aviso ao inicializar tags padrão no SQLite", e);
         }
     }
+
+    // ==================== CLIENTES + CREDENCIAIS + TAGS ====================
 
     public List<ClienteRecord> listarTodos() {
         tokenService.validateRequestToken(JwtJweTokenService.SCOPE_READ);
 
         List<ClienteRecord> list = new ArrayList<>();
-        String sql = "SELECT * FROM clientes ORDER BY id ASC;";
-        try (Connection conn = dbManager.getConnection();
-             PreparedStatement ps = conn.prepareStatement(sql);
-             ResultSet rs = ps.executeQuery()) {
-            while (rs.next()) {
-                list.add(mapRowToRecord(rs));
+        Map<Integer, ClienteRecord> byId = new LinkedHashMap<>();
+
+        try (Connection conn = dbManager.getConnection()) {
+            try (PreparedStatement ps = conn.prepareStatement("SELECT * FROM clientes ORDER BY id ASC;");
+                 ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    ClienteRecord rec = mapRowToRecord(rs);
+                    list.add(rec);
+                    byId.put(rec.getId(), rec);
+                }
+            }
+
+            if (!byId.isEmpty()) {
+                loadAllCredentialsIntoClients(conn, byId);
+                loadAllTagsIntoClients(conn, byId);
             }
         } catch (Exception e) {
             throw AppDiagnostics.illegalState("ERR-CLI-LIST-04",
@@ -169,26 +140,65 @@ public class ClienteService {
         return list;
     }
 
+    private void loadAllCredentialsIntoClients(Connection conn, Map<Integer, ClienteRecord> byId) throws Exception {
+        String sql = "SELECT * FROM cliente_credenciais ORDER BY cliente_id ASC, ordem ASC, id ASC;";
+        try (PreparedStatement ps = conn.prepareStatement(sql);
+             ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+                int clienteId = rs.getInt("cliente_id");
+                ClienteRecord parent = byId.get(clienteId);
+                if (parent == null) continue;
+
+                CredencialCliente cred = new CredencialCliente();
+                cred.setId(rs.getInt("id"));
+                cred.setClienteId(clienteId);
+                cred.setServico(crypto.decrypt(rs.getString("servico_enc")));
+                String u = rs.getString("usuario_login_enc");
+                if (u != null && !u.isBlank()) cred.setUsuarioLogin(crypto.decrypt(u));
+                cred.setSenha(crypto.decrypt(rs.getString("senha_enc")));
+                String o = rs.getString("observacao_enc");
+                if (o != null && !o.isBlank()) cred.setObservacao(crypto.decrypt(o));
+                cred.setOrdem(rs.getInt("ordem"));
+                String cr = rs.getString("criado_em");
+                if (cr != null && !cr.isBlank()) cred.setCriadoEm(LocalDateTime.parse(cr));
+                String up = rs.getString("atualizado_em");
+                if (up != null && !up.isBlank()) cred.setAtualizadoEm(LocalDateTime.parse(up));
+
+                parent.getCredenciais().add(cred);
+            }
+        }
+    }
+
+    private void loadAllTagsIntoClients(Connection conn, Map<Integer, ClienteRecord> byId) throws Exception {
+        String sql = """
+            SELECT ct.cliente_id, t.id, t.nome, t.cor_hex
+            FROM cliente_tags ct
+            INNER JOIN tags t ON t.id = ct.tag_id
+            ORDER BY t.nome ASC;
+        """;
+        try (PreparedStatement ps = conn.prepareStatement(sql);
+             ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+                int clienteId = rs.getInt("cliente_id");
+                ClienteRecord parent = byId.get(clienteId);
+                if (parent == null) continue;
+                parent.getTags().add(new TagCliente(rs.getInt("id"), rs.getString("nome"), rs.getString("cor_hex")));
+            }
+        }
+    }
+
     private ClienteRecord mapRowToRecord(ResultSet rs) throws Exception {
         ClienteRecord rec = new ClienteRecord();
         rec.setId(rs.getInt("id"));
         rec.setNome(crypto.decrypt(rs.getString("nome_enc")));
         rec.setCpfFormatado(crypto.decrypt(rs.getString("cpf_formatado_enc")));
         rec.setCpfHmacIndex(rs.getString("cpf_hmac_index"));
-        rec.setSenhaGov(crypto.decrypt(rs.getString("senha_gov_enc")));
-        rec.setPaginaAgenda(rs.getString("pagina_agenda"));
-        rec.setMesAgenda(rs.getString("mes_agenda"));
-        rec.setOrdemPagina(rs.getInt("ordem_pagina"));
-        rec.setStatusCarimbo(rs.getString("status_carimbo"));
+        rec.setStatus(rs.getString("status"));
 
         String uv = rs.getString("ultima_visita");
         if (uv != null && !uv.isBlank()) {
             rec.setUltimaVisita(LocalDateTime.parse(uv));
         }
-
-        rec.setNomeOriginal(crypto.decrypt(rs.getString("nome_original_enc")));
-        rec.setCpfOriginal(crypto.decrypt(rs.getString("cpf_original_enc")));
-        rec.setSenhaGovOriginal(crypto.decrypt(rs.getString("senha_gov_original_enc")));
 
         String customEnc = rs.getString("custom_fields_enc");
         if (customEnc != null && !customEnc.isBlank()) {
@@ -215,61 +225,94 @@ public class ClienteService {
 
         LocalDateTime now = LocalDateTime.now();
         novo.setCpfFormatado(CpfValidator.formatCpf(novo.getCpfFormatado()));
-        novo.setStatusCarimbo(ClienteRecord.STATUS_AZUL);
+        if (novo.getStatus() == null || novo.getStatus().isBlank()) {
+            novo.setStatus(ClienteRecord.STATUS_ATIVO);
+        }
         novo.setCriadoEm(now);
         novo.setEditadoEm(now);
-        novo.setUltimaVisita(now);
-        novo.setNomeOriginal(novo.getNome());
-        novo.setCpfOriginal(novo.getCpfFormatado());
-        novo.setSenhaGovOriginal(novo.getSenhaGov());
+        if (novo.getUltimaVisita() == null) {
+            novo.setUltimaVisita(now);
+        }
 
         String cpfNum = novo.getCpfNumeros();
         String hmacIdx = crypto.computeBlindIndex(cpfNum);
         String sig = crypto.computeRecordSignature(
-                novo.getNome(), cpfNum, novo.getSenhaGov(), novo.getPaginaAgenda(), novo.getStatusCarimbo());
+                novo.getNome(), cpfNum, novo.getStatus(), novo.getCredenciaisResumo());
 
         String sql = """
             INSERT INTO clientes (
-                nome_enc, cpf_formatado_enc, cpf_hmac_index, senha_gov_enc,
-                pagina_agenda, mes_agenda, ordem_pagina, status_carimbo, ultima_visita,
-                nome_original_enc, cpf_original_enc, senha_gov_original_enc,
+                nome_enc, cpf_formatado_enc, cpf_hmac_index, status, ultima_visita,
                 custom_fields_enc, record_signature_hmac, criado_em, editado_em
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
         """;
 
-        try (Connection conn = dbManager.getConnection();
-             PreparedStatement ps = conn.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
-            String customJson = objectMapper.writeValueAsString(novo.getCustomFields());
+        try (Connection conn = dbManager.getConnection()) {
+            conn.setAutoCommit(false);
+            try {
+                String customJson = objectMapper.writeValueAsString(novo.getCustomFields());
+                try (PreparedStatement ps = conn.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
+                    ps.setString(1, crypto.encrypt(novo.getNome()));
+                    ps.setString(2, crypto.encrypt(novo.getCpfFormatado()));
+                    ps.setString(3, hmacIdx);
+                    ps.setString(4, novo.getStatus());
+                    ps.setString(5, novo.getUltimaVisita() != null ? novo.getUltimaVisita().toString() : null);
+                    ps.setString(6, crypto.encrypt(customJson));
+                    ps.setString(7, sig);
+                    ps.setString(8, now.toString());
+                    ps.setString(9, now.toString());
+                    ps.executeUpdate();
 
-            ps.setString(1, crypto.encrypt(novo.getNome()));
-            ps.setString(2, crypto.encrypt(novo.getCpfFormatado()));
-            ps.setString(3, hmacIdx);
-            ps.setString(4, crypto.encrypt(novo.getSenhaGov()));
-            ps.setString(5, novo.getPaginaAgenda());
-            ps.setString(6, novo.getMesAgenda());
-            ps.setInt(7, novo.getOrdemPagina());
-            ps.setString(8, novo.getStatusCarimbo());
-            ps.setString(9, now.toString());
-            ps.setString(10, crypto.encrypt(novo.getNomeOriginal()));
-            ps.setString(11, crypto.encrypt(novo.getCpfOriginal()));
-            ps.setString(12, crypto.encrypt(novo.getSenhaGovOriginal()));
-            ps.setString(13, crypto.encrypt(customJson));
-            ps.setString(14, sig);
-            ps.setString(15, now.toString());
-            ps.setString(16, now.toString());
-            ps.executeUpdate();
-
-            try (ResultSet keys = ps.getGeneratedKeys()) {
-                if (keys.next()) {
-                    novo.setId(keys.getInt(1));
+                    try (ResultSet keys = ps.getGeneratedKeys()) {
+                        if (keys.next()) {
+                            novo.setId(keys.getInt(1));
+                        }
+                    }
                 }
+                novo.setCpfHmacIndex(hmacIdx);
+
+                replaceClientCredentials(conn, novo.getId(), novo.getCredenciais(), now);
+                replaceClientTags(conn, novo.getId(), novo.getTags());
+
+                conn.commit();
+                return novo;
+            } catch (Exception e) {
+                conn.rollback();
+                throw e;
+            } finally {
+                conn.setAutoCommit(true);
             }
-            novo.setCpfHmacIndex(hmacIdx);
-            return novo;
         } catch (Exception e) {
             throw AppDiagnostics.illegalState("ERR-CLI-CREATE-05",
                     "Erro ao cadastrar novo cliente criptografado ('" + novo.getNome() + "')", e);
         }
+    }
+
+    public int importarClientesEmLote(List<ClienteRecord> novos) {
+        tokenService.validateRequestToken(JwtJweTokenService.SCOPE_WRITE);
+        if (novos == null || novos.isEmpty()) {
+            return 0;
+        }
+        int imported = 0;
+        for (ClienteRecord rec : novos) {
+            if (rec == null || (rec.getNome().isBlank() && rec.getCpfNumeros().isBlank())) {
+                continue;
+            }
+            // Garante que tags referenciadas pelo nome existam no banco
+            if (!rec.getTags().isEmpty()) {
+                List<TagCliente> resolvedTags = new ArrayList<>();
+                for (TagCliente t : rec.getTags()) {
+                    if (t.getId() > 0) {
+                        resolvedTags.add(t);
+                    } else if (!t.getNome().isBlank()) {
+                        resolvedTags.add(obterOuCriarTag(t.getNome(), t.getCorHex()));
+                    }
+                }
+                rec.setTags(resolvedTags);
+            }
+            criarNovoCliente(rec);
+            imported++;
+        }
+        return imported;
     }
 
     public void atualizarCliente(ClienteRecord anterior, ClienteRecord atualizado) {
@@ -278,15 +321,13 @@ public class ClienteService {
 
         LocalDateTime now = LocalDateTime.now();
         atualizado.setCpfFormatado(CpfValidator.formatCpf(atualizado.getCpfFormatado()));
-        atualizado.setStatusCarimbo(ClienteRecord.STATUS_AZUL);
         atualizado.setEditadoEm(now);
         atualizado.setUltimaVisita(now);
 
         String cpfNum = atualizado.getCpfNumeros();
         String hmacIdx = crypto.computeBlindIndex(cpfNum);
         String sig = crypto.computeRecordSignature(
-                atualizado.getNome(), cpfNum, atualizado.getSenhaGov(),
-                atualizado.getPaginaAgenda(), atualizado.getStatusCarimbo());
+                atualizado.getNome(), cpfNum, atualizado.getStatus(), atualizado.getCredenciaisResumo());
         atualizado.setCpfHmacIndex(hmacIdx);
 
         String sql = """
@@ -294,11 +335,7 @@ public class ClienteService {
                 nome_enc = ?,
                 cpf_formatado_enc = ?,
                 cpf_hmac_index = ?,
-                senha_gov_enc = ?,
-                pagina_agenda = ?,
-                mes_agenda = ?,
-                ordem_pagina = ?,
-                status_carimbo = 'AZUL',
+                status = ?,
                 ultima_visita = ?,
                 custom_fields_enc = ?,
                 record_signature_hmac = ?,
@@ -308,28 +345,32 @@ public class ClienteService {
 
         try (Connection conn = dbManager.getConnection()) {
             conn.setAutoCommit(false);
-            try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            try {
                 String customJson = objectMapper.writeValueAsString(atualizado.getCustomFields());
+                try (PreparedStatement ps = conn.prepareStatement(sql)) {
+                    ps.setString(1, crypto.encrypt(atualizado.getNome()));
+                    ps.setString(2, crypto.encrypt(atualizado.getCpfFormatado()));
+                    ps.setString(3, hmacIdx);
+                    ps.setString(4, atualizado.getStatus());
+                    ps.setString(5, now.toString());
+                    ps.setString(6, crypto.encrypt(customJson));
+                    ps.setString(7, sig);
+                    ps.setString(8, now.toString());
+                    ps.setInt(9, atualizado.getId());
+                    ps.executeUpdate();
+                }
 
-                ps.setString(1, crypto.encrypt(atualizado.getNome()));
-                ps.setString(2, crypto.encrypt(atualizado.getCpfFormatado()));
-                ps.setString(3, hmacIdx);
-                ps.setString(4, crypto.encrypt(atualizado.getSenhaGov()));
-                ps.setString(5, atualizado.getPaginaAgenda());
-                ps.setString(6, atualizado.getMesAgenda());
-                ps.setInt(7, atualizado.getOrdemPagina());
-                ps.setString(8, now.toString());
-                ps.setString(9, crypto.encrypt(customJson));
-                ps.setString(10, sig);
-                ps.setString(11, now.toString());
-                ps.setInt(12, atualizado.getId());
-                ps.executeUpdate();
+                replaceClientCredentials(conn, atualizado.getId(), atualizado.getCredenciais(), now);
+                replaceClientTags(conn, atualizado.getId(), atualizado.getTags());
 
                 if (anterior != null) {
                     registrarDiffSeAlterado(conn, atualizado.getId(), "Nome", anterior.getNome(), atualizado.getNome(), jti, now);
                     registrarDiffSeAlterado(conn, atualizado.getId(), "CPF", anterior.getCpfFormatado(), atualizado.getCpfFormatado(), jti, now);
-                    registrarDiffSeAlterado(conn, atualizado.getId(), "Senha Gov", anterior.getSenhaGov(), atualizado.getSenhaGov(), jti, now);
-                    registrarDiffSeAlterado(conn, atualizado.getId(), "Página da Agenda", anterior.getPaginaAgenda(), atualizado.getPaginaAgenda(), jti, now);
+                    registrarDiffSeAlterado(conn, atualizado.getId(), "Status", anterior.getStatusLabel(), atualizado.getStatusLabel(), jti, now);
+                    registrarDiffSeAlterado(conn, atualizado.getId(), "Tags", anterior.getTagsResumo(), atualizado.getTagsResumo(), jti, now);
+                    registrarDiffSeAlterado(conn, atualizado.getId(), "Credenciais",
+                            formatCredentialsForAudit(anterior.getCredenciais()),
+                            formatCredentialsForAudit(atualizado.getCredenciais()), jti, now);
                 }
 
                 conn.commit();
@@ -343,6 +384,83 @@ public class ClienteService {
             throw AppDiagnostics.illegalState("ERR-CLI-UPDATE-06",
                     "Erro ao atualizar dados/histórico do cliente ID #" + atualizado.getId()
                             + " ('" + atualizado.getNome() + "')", e);
+        }
+    }
+
+    private String formatCredentialsForAudit(List<CredencialCliente> creds) {
+        if (creds == null || creds.isEmpty()) return "(nenhuma)";
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < creds.size(); i++) {
+            CredencialCliente c = creds.get(i);
+            if (i > 0) sb.append(" | ");
+            sb.append(c.getServico()).append(": ").append(c.getSenha());
+        }
+        return sb.toString();
+    }
+
+    private void replaceClientCredentials(Connection conn, int clienteId,
+                                          List<CredencialCliente> credenciais, LocalDateTime now) throws Exception {
+        try (PreparedStatement del = conn.prepareStatement("DELETE FROM cliente_credenciais WHERE cliente_id = ?;")) {
+            del.setInt(1, clienteId);
+            del.executeUpdate();
+        }
+        if (credenciais == null || credenciais.isEmpty()) {
+            return;
+        }
+        String insSql = """
+            INSERT INTO cliente_credenciais (
+                cliente_id, servico_enc, usuario_login_enc, senha_enc, observacao_enc, ordem, criado_em, atualizado_em
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+        """;
+        int ordem = 1;
+        try (PreparedStatement ins = conn.prepareStatement(insSql, Statement.RETURN_GENERATED_KEYS)) {
+            for (CredencialCliente cred : credenciais) {
+                if (cred == null) continue;
+                if (cred.getServico().isBlank() && cred.getSenha().isBlank() && cred.getUsuarioLogin().isBlank()) {
+                    continue;
+                }
+                cred.setClienteId(clienteId);
+                cred.setOrdem(ordem);
+                if (cred.getCriadoEm() == null) cred.setCriadoEm(now);
+                cred.setAtualizadoEm(now);
+
+                ins.setInt(1, clienteId);
+                ins.setString(2, crypto.encrypt(cred.getServico()));
+                ins.setString(3, cred.getUsuarioLogin().isBlank() ? null : crypto.encrypt(cred.getUsuarioLogin()));
+                ins.setString(4, crypto.encrypt(cred.getSenha()));
+                ins.setString(5, cred.getObservacao().isBlank() ? null : crypto.encrypt(cred.getObservacao()));
+                ins.setInt(6, ordem++);
+                ins.setString(7, cred.getCriadoEm().toString());
+                ins.setString(8, now.toString());
+                ins.executeUpdate();
+
+                try (ResultSet keys = ins.getGeneratedKeys()) {
+                    if (keys.next()) {
+                        cred.setId(keys.getInt(1));
+                    }
+                }
+            }
+        }
+    }
+
+    private void replaceClientTags(Connection conn, int clienteId, List<TagCliente> tags) throws Exception {
+        try (PreparedStatement del = conn.prepareStatement("DELETE FROM cliente_tags WHERE cliente_id = ?;")) {
+            del.setInt(1, clienteId);
+            del.executeUpdate();
+        }
+        if (tags == null || tags.isEmpty()) {
+            return;
+        }
+        String insSql = "INSERT OR IGNORE INTO cliente_tags (cliente_id, tag_id) VALUES (?, ?);";
+        try (PreparedStatement ins = conn.prepareStatement(insSql)) {
+            for (TagCliente t : tags) {
+                if (t != null && t.getId() > 0) {
+                    ins.setInt(1, clienteId);
+                    ins.setInt(2, t.getId());
+                    ins.addBatch();
+                }
+            }
+            ins.executeBatch();
         }
     }
 
@@ -366,28 +484,26 @@ public class ClienteService {
         }
     }
 
-    public void atualizarStatusCarimbo(ClienteRecord rec, String novoStatus) {
+    public void atualizarStatusCliente(ClienteRecord rec, String novoStatus) {
         tokenService.validateRequestToken(JwtJweTokenService.SCOPE_WRITE);
         LocalDateTime now = LocalDateTime.now();
-        boolean isAzul = ClienteRecord.STATUS_AZUL.equalsIgnoreCase(novoStatus);
-
-        rec.setStatusCarimbo(isAzul ? ClienteRecord.STATUS_AZUL : ClienteRecord.STATUS_LARANJA);
-        rec.setEditadoEm(isAzul ? now : null);
+        rec.setStatus(novoStatus);
+        rec.setEditadoEm(now);
 
         String sig = crypto.computeRecordSignature(
-                rec.getNome(), rec.getCpfNumeros(), rec.getSenhaGov(), rec.getPaginaAgenda(), rec.getStatusCarimbo());
+                rec.getNome(), rec.getCpfNumeros(), rec.getStatus(), rec.getCredenciaisResumo());
 
-        String sql = "UPDATE clientes SET status_carimbo = ?, editado_em = ?, record_signature_hmac = ? WHERE id = ?;";
+        String sql = "UPDATE clientes SET status = ?, editado_em = ?, record_signature_hmac = ? WHERE id = ?;";
         try (Connection conn = dbManager.getConnection();
              PreparedStatement ps = conn.prepareStatement(sql)) {
-            ps.setString(1, rec.getStatusCarimbo());
-            ps.setString(2, isAzul ? now.toString() : null);
+            ps.setString(1, rec.getStatus());
+            ps.setString(2, now.toString());
             ps.setString(3, sig);
             ps.setInt(4, rec.getId());
             ps.executeUpdate();
         } catch (Exception e) {
-            throw AppDiagnostics.illegalState("ERR-CLI-STAMP-07",
-                    "Erro ao alterar status do carimbo (" + novoStatus + ") para o cliente ID #" + rec.getId(), e);
+            throw AppDiagnostics.illegalState("ERR-CLI-STATUS-07",
+                    "Erro ao alterar status (" + novoStatus + ") para o cliente ID #" + rec.getId(), e);
         }
     }
 
@@ -430,6 +546,65 @@ public class ClienteService {
                     "Erro ao excluir registro do cliente ID #" + clienteId, e);
         }
     }
+
+    // ==================== TAGS / ETIQUETAS ====================
+
+    public List<TagCliente> listarTags() {
+        tokenService.validateRequestToken(JwtJweTokenService.SCOPE_READ);
+        List<TagCliente> list = new ArrayList<>();
+        String sql = "SELECT id, nome, cor_hex FROM tags ORDER BY nome ASC;";
+        try (Connection conn = dbManager.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql);
+             ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+                list.add(new TagCliente(rs.getInt("id"), rs.getString("nome"), rs.getString("cor_hex")));
+            }
+        } catch (Exception e) {
+            throw AppDiagnostics.illegalState("ERR-TAG-LIST-25", "Erro ao listar tags", e);
+        }
+        return list;
+    }
+
+    public TagCliente obterOuCriarTag(String nome, String corHex) {
+        tokenService.validateRequestToken(JwtJweTokenService.SCOPE_WRITE);
+        String cleanName = nome != null ? nome.trim() : "";
+        if (cleanName.isBlank()) {
+            throw new IllegalArgumentException("O nome da tag não pode ser vazio.");
+        }
+        for (TagCliente existing : listarTags()) {
+            if (existing.getNome().equalsIgnoreCase(cleanName)) {
+                return existing;
+            }
+        }
+        String color = (corHex != null && !corHex.isBlank()) ? corHex.trim() : "#2563eb";
+        String sql = "INSERT INTO tags (nome, cor_hex) VALUES (?, ?);";
+        try (Connection conn = dbManager.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
+            ps.setString(1, cleanName);
+            ps.setString(2, color);
+            ps.executeUpdate();
+            int id = 0;
+            try (ResultSet keys = ps.getGeneratedKeys()) {
+                if (keys.next()) id = keys.getInt(1);
+            }
+            return new TagCliente(id, cleanName, color);
+        } catch (Exception e) {
+            throw AppDiagnostics.illegalState("ERR-TAG-CREATE-26", "Erro ao criar tag '" + cleanName + "'", e);
+        }
+    }
+
+    public void excluirTag(int tagId) {
+        tokenService.validateRequestToken(JwtJweTokenService.SCOPE_SETTINGS);
+        try (Connection conn = dbManager.getConnection();
+             PreparedStatement ps = conn.prepareStatement("DELETE FROM tags WHERE id = ?;")) {
+            ps.setInt(1, tagId);
+            ps.executeUpdate();
+        } catch (Exception e) {
+            throw AppDiagnostics.illegalState("ERR-TAG-DELETE-27", "Erro ao excluir tag ID #" + tagId, e);
+        }
+    }
+
+    // ==================== HISTÓRICOS ====================
 
     public List<HistoricoEdicao> listarHistoricoEdicoes(int clienteId) {
         tokenService.validateRequestToken(JwtJweTokenService.SCOPE_READ);
@@ -483,7 +658,7 @@ public class ClienteService {
         return list;
     }
 
-    // ==================== MOTOR DE AVISOS / ALERTAS AGENDADOS (SINO) ====================
+    // ==================== MOTOR DE AVISOS / ALERTAS AGENDADOS ====================
 
     public AvisoCliente criarAviso(int clienteId, LocalDateTime dataHoraAgendada, String observacaoAviso) {
         tokenService.validateRequestToken(JwtJweTokenService.SCOPE_WRITE);
@@ -521,9 +696,6 @@ public class ClienteService {
         }
     }
 
-    /**
-     * Encerra um alerta (com ou sem observação de encerramento) e mantém gravado no histórico de alertas do cliente.
-     */
     public void encerrarAviso(int avisoId, String observacaoEncerramento) {
         tokenService.validateRequestToken(JwtJweTokenService.SCOPE_WRITE);
         LocalDateTime now = LocalDateTime.now();
@@ -644,7 +816,7 @@ public class ClienteService {
         }
     }
 
-    // ==================== COLUNAS DINÂMICAS (AJUSTES) ====================
+    // ==================== COLUNAS DINÂMICAS ====================
 
     public List<ColunaDinamica> listarColunasDinamicas() {
         tokenService.validateRequestToken(JwtJweTokenService.SCOPE_READ);
@@ -680,11 +852,16 @@ public class ClienteService {
     public ColunaDinamica criarColunaDinamica(String titulo, String tipoDado, List<String> opcoesLista,
                                               boolean visivel, boolean filtravel, boolean imprimivel) {
         tokenService.validateRequestToken(JwtJweTokenService.SCOPE_SETTINGS);
+        List<ColunaDinamica> atuais = listarColunasDinamicas();
+        for (ColunaDinamica existing : atuais) {
+            if (existing.getTituloExibicao().equalsIgnoreCase(titulo.trim())) {
+                return existing;
+            }
+        }
+
         String slug = "col_" + titulo.toLowerCase()
                 .replaceAll("[^a-z0-9]+", "_")
                 .replaceAll("^_+|_+$", "") + "_" + (System.currentTimeMillis() % 10000);
-
-        List<ColunaDinamica> atuais = listarColunasDinamicas();
         int ordem = atuais.size() + 1;
 
         String sql = """
@@ -796,5 +973,117 @@ public class ClienteService {
                     "Aviso ao ler configuração '" + chave + "' (retornando valor padrão)", e);
         }
         return padrao;
+    }
+
+    // ==================== GERADOR DE DADOS DEMO (FICTÍCIOS) ====================
+
+    /**
+     * Popula uma base fictícia realista de 12 clientes, múltiplas credenciais, tags e alertas
+     * para demonstração e testes de novos usuários do GitHub (sem nenhum dado real).
+     */
+    public int carregarDadosDemonstracao() {
+        tokenService.validateRequestToken(JwtJweTokenService.SCOPE_WRITE);
+        ensureDefaultTags();
+
+        Map<String, TagCliente> tagsByName = new HashMap<>();
+        for (TagCliente t : listarTags()) {
+            tagsByName.put(t.getNome().toLowerCase(), t);
+        }
+
+        ColunaDinamica colTelefone = criarColunaDinamica("Telefone / WhatsApp", ColunaDinamica.TIPO_TEXTO,
+                Collections.emptyList(), true, true, true);
+
+        record DemoRow(String nome, String cpf, String status, String tel, String obs,
+                       String[] tags, String[][] creds) {}
+
+        List<DemoRow> rows = List.of(
+                new DemoRow("Ana Carolina Ferreira", "529.982.247-25", ClienteRecord.STATUS_ATIVO, "(11) 98765-4321",
+                        "Aposentadoria por idade — protocolo INSS em análise.",
+                        new String[]{"Previdenciário", "Prioritário"},
+                        new String[][]{{"Gov.br / Meu INSS", "", "AnaFerreira@2026", "Acesso nível Prata"},
+                                {"e-CAC (Receita Federal)", "", "Ecac#Ana26", "Declaração IR 2025"}}),
+                new DemoRow("Bruno Henrique Almeida", "111.444.777-35", ClienteRecord.STATUS_ATIVO, "(11) 97654-1234",
+                        "Reclamação trabalhista — audiência de instrução marcada.",
+                        new String[]{"Trabalhista"},
+                        new String[][]{{"Gov.br / Meu INSS", "", "Bruno#Trab26", ""},
+                                {"FGTS / Caixa", "", "Fgts8821@", "Extrato analítico pendente"}}),
+                new DemoRow("Carla Beatriz Nogueira", "390.533.447-05", ClienteRecord.STATUS_PENDENTE, "(21) 99123-4567",
+                        "Falta enviar CTPS digitalizada e comprovante de residência.",
+                        new String[]{"Previdenciário", "Aguardando Docs"},
+                        new String[][]{{"Gov.br / Meu INSS", "", "CarlaN@2026", ""}}),
+                new DemoRow("Diego Rafael Monteiro", "734.129.850-40", ClienteRecord.STATUS_ATIVO, "(31) 98888-7766",
+                        "Ação de revisão contratual bancária em andamento.",
+                        new String[]{"Cível"},
+                        new String[][]{{"PJe / Portal do Tribunal", "diego.monteiro", "Pje!Diego26", "Consulta pública"}}),
+                new DemoRow("Eduarda Lima Cavalcanti", "285.941.630-19", ClienteRecord.STATUS_ATIVO, "(41) 99456-7890",
+                        "Auxílio-doença com perícia agendada para próxima quinzena.",
+                        new String[]{"Previdenciário", "Prioritário"},
+                        new String[][]{{"Gov.br / Meu INSS", "", "Eduarda#Inss26", "Verificar laudo médico"}}),
+                new DemoRow("Fernando Augusto Ribeiro", "618.304.920-02", ClienteRecord.STATUS_ARQUIVADO, "(19) 98111-2233",
+                        "Processo encerrado com acordo homologado e quitado.",
+                        new String[]{"Trabalhista"},
+                        new String[][]{{"Gov.br / Meu INSS", "", "FerRib@2025", "Encerrado"}}),
+                new DemoRow("Gabriela Souza Martins", "849.275.160-88", ClienteRecord.STATUS_PENDENTE, "(11) 99333-4455",
+                        "Aguardando assinatura da procuração ad judicia.",
+                        new String[]{"Cível", "Aguardando Docs"},
+                        new String[][]{{"Gov.br / Meu INSS", "", "GabiM@2026", "Assinatura digital Gov.br"}}),
+                new DemoRow("Henrique Oliveira Castro", "462.819.350-71", ClienteRecord.STATUS_ATIVO, "(51) 99777-8899",
+                        "Planejamento previdenciário completo — simulação CNIS concluída.",
+                        new String[]{"Previdenciário"},
+                        new String[][]{{"Gov.br / Meu INSS", "", "HenriqueC#26", "CNIS baixado"},
+                                {"e-CAC (Receita Federal)", "", "EcacHenr26!", ""}}),
+                new DemoRow("Isabela Cristina Duarte", "915.482.730-66", ClienteRecord.STATUS_ATIVO, "(61) 98222-3344",
+                        "BPC/LOAS — atualização de CadÚnico confirmada.",
+                        new String[]{"Previdenciário"},
+                        new String[][]{{"Gov.br / Meu INSS", "", "IsaDuarte@26", ""}}),
+                new DemoRow("João Pedro Vasconcelos", "357.690.148-20", ClienteRecord.STATUS_PENDENTE, "(71) 99666-5544",
+                        "Verificação de verbas rescisórias e seguro-desemprego.",
+                        new String[]{"Trabalhista", "Aguardando Docs"},
+                        new String[][]{{"Carteira de Trabalho Digital", "", "JpVasc#2026", ""}}),
+                new DemoRow("Larissa Mendes Teixeira", "604.218.970-13", ClienteRecord.STATUS_ATIVO, "(85) 99555-6677",
+                        "Inventário extrajudicial — certidões negativas em emissão.",
+                        new String[]{"Cível", "Prioritário"},
+                        new String[][]{{"Gov.br / Meu INSS", "", "LariMendes@26", ""},
+                                {"e-CAC (Receita Federal)", "", "LariEcac#26", "CND Federal"}}),
+                new DemoRow("Marcos Vinícius Barbosa", "198.753.460-90", ClienteRecord.STATUS_ARQUIVADO, "(11) 97111-9900",
+                        "Benefício concedido e implantado sem pendências.",
+                        new String[]{"Previdenciário"},
+                        new String[][]{{"Gov.br / Meu INSS", "", "MarcosV@2025", ""}})
+        );
+
+        List<ClienteRecord> created = new ArrayList<>();
+        for (DemoRow d : rows) {
+            ClienteRecord rec = new ClienteRecord();
+            rec.setNome(d.nome());
+            rec.setCpfFormatado(d.cpf());
+            rec.setStatus(d.status());
+            rec.setCustomFieldValue(DEFAULT_OBSERVACOES_KEY, d.obs());
+            rec.setCustomFieldValue(colTelefone.getChaveJson(), d.tel());
+
+            List<TagCliente> recTags = new ArrayList<>();
+            for (String tn : d.tags()) {
+                TagCliente found = tagsByName.get(tn.toLowerCase());
+                if (found != null) recTags.add(found);
+            }
+            rec.setTags(recTags);
+
+            List<CredencialCliente> recCreds = new ArrayList<>();
+            for (String[] c : d.creds()) {
+                recCreds.add(new CredencialCliente(c[0], c[1], c[2], c[3]));
+            }
+            rec.setCredenciais(recCreds);
+            created.add(criarNovoCliente(rec));
+        }
+
+        if (created.size() >= 3) {
+            criarAviso(created.get(0).getId(), LocalDateTime.now().plusHours(2),
+                    "Conferir andamento do requerimento no Meu INSS e retornar ligação para a cliente.");
+            criarAviso(created.get(2).getId(), LocalDateTime.now().plusDays(1),
+                    "Cobrar envio da CTPS digitalizada e comprovante de residência.");
+            criarAviso(created.get(4).getId(), LocalDateTime.now().plusDays(3),
+                    "Confirmar data e local da perícia médica com a cliente.");
+        }
+
+        return created.size();
     }
 }

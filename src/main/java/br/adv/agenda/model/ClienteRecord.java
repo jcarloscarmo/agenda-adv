@@ -5,20 +5,23 @@ import br.adv.agenda.util.TextNormalizer;
 
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
 
 /**
- * Modelo de domínio do Cliente da Agenda do Escritório de Advocacia.
+ * Modelo de domínio genérico do Cliente no AgendaAdv Open Source (v2.0).
  *
- * Em disco (SQLite), os campos sensíveis (nome, cpf, senhaGov, originais, customFields)
- * são armazenados criptografados com AES-256-GCM + SQLCipher.
- * Em memória, só são instanciados mediante sessão autenticada.
+ * Em disco (SQLite), os campos sensíveis (nome, cpf, credenciais, customFields)
+ * são armazenados criptografados com AES-256-GCM + SQLCipher (Envelope Encryption).
  */
 public class ClienteRecord {
 
-    public static final String STATUS_LARANJA = "LARANJA"; // Nunca editado pelo usuário (extração original)
-    public static final String STATUS_AZUL = "AZUL";       // Editado/Revisado pelo usuário
+    public static final String STATUS_ATIVO = "ATIVO";
+    public static final String STATUS_PENDENTE = "PENDENTE";
+    public static final String STATUS_ARQUIVADO = "ARQUIVADO";
 
     private static final DateTimeFormatter DISPLAY_FMT = DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm");
 
@@ -27,15 +30,10 @@ public class ClienteRecord {
     private String cpfFormatado;
     private String cpfNumeros;
     private String cpfHmacIndex;
-    private String senhaGov;
-    private String paginaAgenda;
-    private String mesAgenda;
-    private int ordemPagina;
-    private String statusCarimbo = STATUS_LARANJA;
+    private String status = STATUS_ATIVO;
+    private List<TagCliente> tags = new ArrayList<>();
+    private List<CredencialCliente> credenciais = new ArrayList<>();
     private LocalDateTime ultimaVisita;
-    private String nomeOriginal;
-    private String cpfOriginal;
-    private String senhaGovOriginal;
     private Map<String, String> customFields = new LinkedHashMap<>();
     private LocalDateTime criadoEm;
     private LocalDateTime editadoEm;
@@ -93,56 +91,96 @@ public class ClienteRecord {
         this.cpfHmacIndex = cpfHmacIndex;
     }
 
-    public String getSenhaGov() {
-        return senhaGov != null ? senhaGov : "";
+    public String getStatus() {
+        if (status == null || status.isBlank()) {
+            return STATUS_ATIVO;
+        }
+        return status;
     }
 
-    public void setSenhaGov(String senhaGov) {
-        this.senhaGov = senhaGov != null ? senhaGov.trim() : "";
-    }
-
-    public String getPaginaAgenda() {
-        return paginaAgenda != null ? paginaAgenda : "";
-    }
-
-    public void setPaginaAgenda(String paginaAgenda) {
-        this.paginaAgenda = paginaAgenda != null ? paginaAgenda.trim() : "";
-        if (this.paginaAgenda.contains("-")) {
-            this.mesAgenda = this.paginaAgenda.substring(0, this.paginaAgenda.indexOf('-')).toLowerCase();
+    public void setStatus(String status) {
+        if (STATUS_PENDENTE.equalsIgnoreCase(status)) {
+            this.status = STATUS_PENDENTE;
+        } else if (STATUS_ARQUIVADO.equalsIgnoreCase(status)) {
+            this.status = STATUS_ARQUIVADO;
         } else {
-            this.mesAgenda = this.paginaAgenda.toLowerCase();
+            this.status = STATUS_ATIVO;
         }
     }
 
-    public String getMesAgenda() {
-        if (mesAgenda == null || mesAgenda.isBlank()) {
-            setPaginaAgenda(paginaAgenda);
+    public boolean isAtivo() {
+        return STATUS_ATIVO.equalsIgnoreCase(getStatus());
+    }
+
+    public boolean isPendente() {
+        return STATUS_PENDENTE.equalsIgnoreCase(getStatus());
+    }
+
+    public boolean isArquivado() {
+        return STATUS_ARQUIVADO.equalsIgnoreCase(getStatus());
+    }
+
+    public String getStatusLabel() {
+        return switch (getStatus()) {
+            case STATUS_PENDENTE -> "Pendente";
+            case STATUS_ARQUIVADO -> "Arquivado";
+            default -> "Ativo";
+        };
+    }
+
+    public List<TagCliente> getTags() {
+        return tags;
+    }
+
+    public void setTags(List<TagCliente> tags) {
+        this.tags = tags != null ? new ArrayList<>(tags) : new ArrayList<>();
+    }
+
+    public boolean hasTagId(int tagId) {
+        return tags.stream().anyMatch(t -> t.getId() == tagId);
+    }
+
+    public String getTagsResumo() {
+        if (tags == null || tags.isEmpty()) {
+            return "";
         }
-        return mesAgenda != null ? mesAgenda : "";
+        return tags.stream().map(TagCliente::getNome).collect(Collectors.joining(", "));
     }
 
-    public void setMesAgenda(String mesAgenda) {
-        this.mesAgenda = mesAgenda;
+    public List<CredencialCliente> getCredenciais() {
+        return credenciais;
     }
 
-    public int getOrdemPagina() {
-        return ordemPagina;
+    public void setCredenciais(List<CredencialCliente> credenciais) {
+        this.credenciais = credenciais != null ? new ArrayList<>(credenciais) : new ArrayList<>();
     }
 
-    public void setOrdemPagina(int ordemPagina) {
-        this.ordemPagina = ordemPagina;
+    public CredencialCliente getCredencialPrincipal() {
+        if (credenciais == null || credenciais.isEmpty()) {
+            return null;
+        }
+        return credenciais.get(0);
     }
 
-    public String getStatusCarimbo() {
-        return statusCarimbo != null ? statusCarimbo : STATUS_LARANJA;
+    public String getSenhaPrincipal() {
+        CredencialCliente primary = getCredencialPrincipal();
+        return primary != null ? primary.getSenha() : "";
     }
 
-    public void setStatusCarimbo(String statusCarimbo) {
-        this.statusCarimbo = statusCarimbo;
+    public String getServicoPrincipal() {
+        CredencialCliente primary = getCredencialPrincipal();
+        return primary != null ? primary.getServico() : "";
     }
 
-    public boolean isEditadoAzul() {
-        return STATUS_AZUL.equalsIgnoreCase(statusCarimbo);
+    public String getCredenciaisResumo() {
+        if (credenciais == null || credenciais.isEmpty()) {
+            return "";
+        }
+        CredencialCliente primary = credenciais.get(0);
+        if (credenciais.size() == 1) {
+            return primary.getServico();
+        }
+        return primary.getServico() + " (+" + (credenciais.size() - 1) + ")";
     }
 
     public LocalDateTime getUltimaVisita() {
@@ -154,34 +192,7 @@ public class ClienteRecord {
     }
 
     public String getUltimaVisitaFormatada() {
-        if (ultimaVisita == null) {
-            return "Nunca consultado";
-        }
-        return ultimaVisita.format(DISPLAY_FMT);
-    }
-
-    public String getNomeOriginal() {
-        return nomeOriginal != null ? nomeOriginal : "";
-    }
-
-    public void setNomeOriginal(String nomeOriginal) {
-        this.nomeOriginal = nomeOriginal;
-    }
-
-    public String getCpfOriginal() {
-        return cpfOriginal != null ? cpfOriginal : "";
-    }
-
-    public void setCpfOriginal(String cpfOriginal) {
-        this.cpfOriginal = cpfOriginal;
-    }
-
-    public String getSenhaGovOriginal() {
-        return senhaGovOriginal != null ? senhaGovOriginal : "";
-    }
-
-    public void setSenhaGovOriginal(String senhaGovOriginal) {
-        this.senhaGovOriginal = senhaGovOriginal;
+        return ultimaVisita != null ? ultimaVisita.format(DISPLAY_FMT) : "Nunca acessado";
     }
 
     public Map<String, String> getCustomFields() {
@@ -193,9 +204,7 @@ public class ClienteRecord {
     }
 
     public String getCustomFieldValue(String key) {
-        if (customFields == null || key == null) {
-            return "";
-        }
+        if (customFields == null || key == null) return "";
         return customFields.getOrDefault(key, "");
     }
 
@@ -227,17 +236,6 @@ public class ClienteRecord {
     }
 
     public String getEditadoEmFormatado() {
-        if (editadoEm == null) {
-            return "Nunca editado";
-        }
-        return editadoEm.format(DISPLAY_FMT);
-    }
-
-    public boolean isCpfValido() {
-        return CpfValidator.isValid(cpfFormatado);
-    }
-
-    public boolean isSemSenhaGov() {
-        return senhaGov == null || senhaGov.isBlank();
+        return editadoEm != null ? editadoEm.format(DISPLAY_FMT) : "—";
     }
 }

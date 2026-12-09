@@ -103,6 +103,21 @@ public class BackupService {
                 Files.copy(sourceDb, targetPath, StandardCopyOption.REPLACE_EXISTING);
             }
 
+            // Preserva também os metadados do cofre (vault.meta.json) junto aos backups para restauração completa
+            Path vaultMeta = sourceDb.getParent() != null ? sourceDb.getParent().resolve("vault.meta.json") : null;
+            if (vaultMeta != null && Files.exists(vaultMeta)) {
+                try {
+                    Files.copy(vaultMeta, backupDir.resolve("vault.meta.json"), StandardCopyOption.REPLACE_EXISTING);
+                    if (mirrorBackupFolder != null && !mirrorBackupFolder.isBlank()) {
+                        Path mirrorDir = Paths.get(mirrorBackupFolder);
+                        if (Files.exists(mirrorDir) && Files.isDirectory(mirrorDir)) {
+                            Files.copy(vaultMeta, mirrorDir.resolve("vault.meta.json"), StandardCopyOption.REPLACE_EXISTING);
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+
             // Se um banco externo original foi migrado na instalação MSI, mantém sincronizado também
             Path externalOrigin = DatabaseManager.getDetectedExternalOriginDbPath();
             if (externalOrigin != null

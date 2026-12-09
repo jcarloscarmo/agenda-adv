@@ -56,6 +56,13 @@ public class JwtJweTokenService {
         this(AppSecretsConfig.getAccessPassword(), AppSecretsConfig.getDbMasterPassword());
     }
 
+    /**
+     * Inicializa o provedor de tokens JWE/JWT diretamente a partir da DEK desbloqueada pelo VaultConfigService.
+     */
+    public JwtJweTokenService(String vaultDekHex) {
+        this(vaultDekHex, vaultDekHex);
+    }
+
     public JwtJweTokenService(String expectedAccessPassword, String dbMasterPassword) {
         try {
             String combinedSecret = dbMasterPassword + "::" + expectedAccessPassword;
@@ -86,6 +93,13 @@ public class JwtJweTokenService {
     }
 
     /**
+     * Emite um Token Criptografado JWE/JWT após autenticação bem-sucedida via VaultConfigService.
+     */
+    public synchronized String issueSessionTokenForAuthenticatedVault() {
+        return createAndActivateSessionToken();
+    }
+
+    /**
      * Valida a senha de acesso configurada em tempo constante e emite o Token Criptografado JWE/JWT.
      */
     public synchronized String authenticateAndIssueToken(String inputPassword) {
@@ -96,7 +110,10 @@ public class JwtJweTokenService {
         if (!MessageDigest.isEqual(this.accessPasswordHash, candidateHash)) {
             throw new UnauthorizedSessionException("[ERR-AUTH-INVALID-04] Senha de acesso inválida.");
         }
+        return createAndActivateSessionToken();
+    }
 
+    private String createAndActivateSessionToken() {
         long now = Instant.now().getEpochSecond();
         long ttl = this.sessionTtlSeconds;
         long exp = ttl > 0 ? (now + ttl) : 0L; // 0 = sem expiração automática
@@ -108,7 +125,7 @@ public class JwtJweTokenService {
         header.put("typ", "JWE+JWT");
 
         Map<String, Object> claims = new LinkedHashMap<>();
-        claims.put("iss", "agenda-adv-spring-security-provider");
+        claims.put("iss", "agenda-adv-vault-security-provider");
         claims.put("sub", "OPERADOR_ESCRITORIO");
         claims.put("jti", jti);
         claims.put("iat", now);

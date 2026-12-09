@@ -162,12 +162,11 @@ public class FieldEncryptionService {
     /**
      * Gera assinatura HMAC-SHA256 de integridade da linha do registro.
      */
-    public String computeRecordSignature(String nome, String cpfNumeros, String senhaGov, String pagina, String statusCarimbo) {
+    public String computeRecordSignature(String nome, String cpfNumeros, String status, String credenciaisSummary) {
         String payload = (nome == null ? "" : nome) + "|"
                 + (cpfNumeros == null ? "" : cpfNumeros) + "|"
-                + (senhaGov == null ? "" : senhaGov) + "|"
-                + (pagina == null ? "" : pagina) + "|"
-                + (statusCarimbo == null ? "" : statusCarimbo);
+                + (status == null ? "" : status) + "|"
+                + (credenciaisSummary == null ? "" : credenciaisSummary);
         return computeBlindIndex(payload);
     }
 }

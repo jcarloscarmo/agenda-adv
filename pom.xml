@@ -6,9 +6,9 @@
 
     <groupId>br.adv.agenda</groupId>
     <artifactId>agenda-adv-javafx</artifactId>
-    <version>1.0.0</version>
+    <version>2.0.0</version>
     <packaging>jar</packaging>
-    <name>AgendaAdv - Gestão de Credenciais Gov.br</name>
+    <name>AgendaAdv - Cofre-CRM Criptografado para Escritórios</name>
 
     <properties>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
@@ -79,6 +79,20 @@
     </dependencies>
 
     <build>
+        <resources>
+            <resource>
+                <directory>src/main/resources</directory>
+                <excludes>
+                    <exclude>security.properties</exclude>
+                    <exclude>seed/**</exclude>
+                    <exclude>**/*.xlsx</exclude>
+                    <exclude>**/*.xls</exclude>
+                    <exclude>**/*.csv</exclude>
+                    <exclude>**/*.pdf</exclude>
+                    <exclude>**/*.db</exclude>
+                </excludes>
+            </resource>
+        </resources>
         <plugins>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>

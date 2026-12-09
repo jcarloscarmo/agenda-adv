@@ -2,6 +2,7 @@ package br.adv.agenda.service;
 
 import br.adv.agenda.model.ClienteRecord;
 import br.adv.agenda.model.ColunaDinamica;
+import br.adv.agenda.model.CredencialCliente;
 import br.adv.agenda.security.JwtJweTokenService;
 import br.adv.agenda.util.AppDiagnostics;
 import javafx.geometry.Insets;
@@ -17,6 +18,7 @@ import javafx.scene.control.Alert;
 import javafx.scene.control.Button;
 import javafx.scene.control.CheckBox;
 import javafx.scene.control.Label;
+import javafx.scene.control.ScrollPane;
 import javafx.scene.control.Separator;
 import javafx.scene.layout.BorderPane;
 import javafx.scene.layout.GridPane;
@@ -35,7 +37,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.List;
 
 /**
- * Serviço de Pré-visualização e Impressão da Ficha de Registro do Cliente (RF06).
+ * Serviço de Pré-visualização e Impressão da Ficha de Registro do Cliente (AgendaAdv v2.0).
  * Protegido pelo Interceptor de Token JWE (SCOPE_PRINT_FICHA).
  */
 public class PrintFichaService {
@@ -63,11 +65,11 @@ public class PrintFichaService {
         dialog.initModality(Modality.WINDOW_MODAL);
         dialog.setTitle("Imprimir Ficha do Cliente — " + cliente.getNome());
 
-        CheckBox chkIncluirSenha = new CheckBox("Incluir Senha Gov.br na Ficha Impressa");
-        chkIncluirSenha.setSelected(true);
-        chkIncluirSenha.setStyle("-fx-font-weight: bold; -fx-text-fill: #1e293b;");
+        CheckBox chkIncluirCredenciais = new CheckBox("Incluir Credenciais / Senhas na Ficha Impressa");
+        chkIncluirCredenciais.setSelected(true);
+        chkIncluirCredenciais.setStyle("-fx-font-weight: bold; -fx-text-fill: #1e293b;");
 
-        CheckBox chkIncluirMetadados = new CheckBox("Incluir Página da Agenda e Última Visita");
+        CheckBox chkIncluirMetadados = new CheckBox("Incluir Status, Tags e Última Visita");
         chkIncluirMetadados.setSelected(true);
 
         StackPane previewContainer = new StackPane();
@@ -80,17 +82,21 @@ public class PrintFichaService {
                     cliente,
                     colunasDinamicas,
                     nomeEscritorio,
-                    chkIncluirSenha.isSelected(),
+                    chkIncluirCredenciais.isSelected(),
                     chkIncluirMetadados.isSelected()
             );
             previewContainer.getChildren().setAll(currentPrintableCard[0]);
         };
 
-        chkIncluirSenha.selectedProperty().addListener((obs, o, n) -> rebuildCard.run());
+        chkIncluirCredenciais.selectedProperty().addListener((obs, o, n) -> rebuildCard.run());
         chkIncluirMetadados.selectedProperty().addListener((obs, o, n) -> rebuildCard.run());
         rebuildCard.run();
 
-        HBox optionsBar = new HBox(20, chkIncluirSenha, chkIncluirMetadados);
+        ScrollPane scrollPreview = new ScrollPane(previewContainer);
+        scrollPreview.setFitToWidth(true);
+        scrollPreview.setStyle("-fx-background-color: #cbd5e1;");
+
+        HBox optionsBar = new HBox(20, chkIncluirCredenciais, chkIncluirMetadados);
         optionsBar.setAlignment(Pos.CENTER_LEFT);
         optionsBar.setPadding(new Insets(12, 18, 12, 18));
         optionsBar.setStyle("-fx-background-color: #f8fafc; -fx-border-color: #e2e8f0; -fx-border-width: 0 0 1 0;");
@@ -98,8 +104,8 @@ public class PrintFichaService {
         Button btnCancelar = new Button("Fechar");
         btnCancelar.setOnAction(e -> dialog.close());
 
-        Button btnImprimir = new Button("🖨️ Enviar para Impressora / Salvar PDF");
-        btnImprimir.setStyle("-fx-background-color: #2563eb; -fx-text-fill: white; -fx-font-weight: bold; -fx-padding: 8 18 8 18;");
+        Button btnImprimir = new Button("Imprimir / Salvar PDF");
+        btnImprimir.setStyle("-fx-background-color: #2563eb; -fx-text-fill: white; -fx-font-weight: bold; -fx-padding: 8 18 8 18; -fx-cursor: hand;");
         btnImprimir.setOnAction(e -> {
             tokenService.validateRequestToken(JwtJweTokenService.SCOPE_PRINT);
             executarImpressaoHardware(dialog, currentPrintableCard[0], cliente, onVisitUpdated);
@@ -114,10 +120,10 @@ public class PrintFichaService {
 
         BorderPane root = new BorderPane();
         root.setTop(optionsBar);
-        root.setCenter(previewContainer);
+        root.setCenter(scrollPreview);
         root.setBottom(footerBar);
 
-        Scene scene = new Scene(root, 680, 560);
+        Scene scene = new Scene(root, 700, 600);
         dialog.setScene(scene);
         dialog.show();
     }
@@ -125,7 +131,7 @@ public class PrintFichaService {
     private VBox buildPrintableCard(ClienteRecord cliente,
                                     List<ColunaDinamica> colunasDinamicas,
                                     String nomeEscritorio,
-                                    boolean incluirSenha,
+                                    boolean incluirCredenciais,
                                     boolean incluirMetadados) {
         VBox card = new VBox(14);
         card.setPrefWidth(520);
@@ -134,13 +140,13 @@ public class PrintFichaService {
         card.setStyle("-fx-background-color: white; -fx-border-color: #1e293b; -fx-border-width: 1.5; -fx-border-radius: 6; -fx-background-radius: 6;");
 
         String tituloEsc = (nomeEscritorio == null || nomeEscritorio.isBlank())
-                ? "ESCRITÓRIO DE ADVOCACIA — FICHA DO CLIENTE"
+                ? "FICHA DO CLIENTE — AGENDAADV"
                 : nomeEscritorio.toUpperCase();
 
         Label lblEscritorio = new Label(tituloEsc);
         lblEscritorio.setStyle("-fx-font-size: 15px; -fx-font-weight: bold; -fx-text-fill: #0f172a;");
 
-        Label lblSub = new Label("Ficha de Cadastro e Credenciais Gov.br • Emitida em " + LocalDateTime.now().format(NOW_FMT));
+        Label lblSub = new Label("Ficha de Cadastro e Credenciais • Emitida em " + LocalDateTime.now().format(NOW_FMT));
         lblSub.setStyle("-fx-font-size: 11px; -fx-text-fill: #475569;");
 
         VBox headerBox = new VBox(4, lblEscritorio, lblSub);
@@ -152,25 +158,37 @@ public class PrintFichaService {
 
         int row = 0;
         addFieldRow(grid, row++, "NOME DO CLIENTE:", cliente.getNome(), false);
-        addFieldRow(grid, row++, "CPF:", cliente.getCpfFormatado(), true);
+        addFieldRow(grid, row++, "CPF:", cliente.getCpfFormatado().isBlank() ? "(Não informado)" : cliente.getCpfFormatado(), true);
 
-        if (incluirSenha) {
-            String senhaVal = cliente.getSenhaGov().isBlank() ? "(Não informada)" : cliente.getSenhaGov();
-            addFieldRow(grid, row++, "SENHA GOV.BR:", senhaVal, true);
+        if (incluirCredenciais) {
+            if (cliente.getCredenciais().isEmpty()) {
+                addFieldRow(grid, row++, "CREDENCIAIS:", "(Nenhuma credencial cadastrada)", false);
+            } else {
+                for (CredencialCliente cred : cliente.getCredenciais()) {
+                    StringBuilder credLine = new StringBuilder();
+                    if (!cred.getUsuarioLogin().isBlank()) {
+                        credLine.append("Login: ").append(cred.getUsuarioLogin()).append(" | ");
+                    }
+                    credLine.append("Senha: ").append(cred.getSenha().isBlank() ? "(vazia)" : cred.getSenha());
+                    if (!cred.getObservacao().isBlank()) {
+                        credLine.append("\nObs.: ").append(cred.getObservacao());
+                    }
+                    addFieldRow(grid, row++, cred.getServico().toUpperCase() + ":", credLine.toString(), true);
+                }
+            }
         }
 
         if (incluirMetadados) {
-            addFieldRow(grid, row++, "PÁGINA NA AGENDA:", cliente.getPaginaAgenda() + " (Linha #" + cliente.getOrdemPagina() + ")", false);
-            addFieldRow(grid, row++, "STATUS DE REVISÃO:",
-                    cliente.isEditadoAzul() ? "AZUL (Conferido / Editado pelo Usuário)" : "LARANJA (Extração Original)", false);
-            addFieldRow(grid, row++, "ÚLTIMA VISITA / CONSULTA:", cliente.getUltimaVisitaFormatada(), false);
+            addFieldRow(grid, row++, "STATUS:", cliente.getStatusLabel(), false);
+            if (!cliente.getTags().isEmpty()) {
+                addFieldRow(grid, row++, "TAGS / ÁREAS:", cliente.getTagsResumo(), false);
+            }
+            addFieldRow(grid, row++, "ÚLTIMA VISITA:", cliente.getUltimaVisitaFormatada(), false);
         }
 
         if (colunasDinamicas != null) {
             for (ColunaDinamica col : colunasDinamicas) {
-                if (!col.isImprimivel()) {
-                    continue;
-                }
+                if (!col.isImprimivel()) continue;
                 String val = cliente.getCustomFieldValue(col.getChaveJson());
                 if (val != null && !val.isBlank()) {
                     addFieldRow(grid, row++, col.getTituloExibicao().toUpperCase() + ":", val, false);
@@ -178,7 +196,7 @@ public class PrintFichaService {
             }
         }
 
-        Label lblRodape = new Label("Documento de uso exclusivo do cliente e do escritório de advocacia. Mantenha sua senha Gov.br em local seguro.");
+        Label lblRodape = new Label("Documento confidencial de uso exclusivo do cliente e do escritório. Mantenha suas credenciais em local seguro.");
         lblRodape.setWrapText(true);
         lblRodape.setStyle("-fx-font-size: 10px; -fx-text-fill: #64748b;");
 
@@ -194,8 +212,8 @@ public class PrintFichaService {
         Label val = new Label(valueText);
         val.setWrapText(true);
         if (monospaceHighlight) {
-            val.setStyle("-fx-font-family: 'Consolas', 'Courier New', monospace; -fx-font-size: 15px; -fx-font-weight: bold; "
-                    + "-fx-text-fill: #0f172a; -fx-background-color: #f1f5f9; -fx-padding: 4 10 4 10; "
+            val.setStyle("-fx-font-family: 'Consolas', 'Courier New', monospace; -fx-font-size: 13px; -fx-font-weight: bold; "
+                    + "-fx-text-fill: #0f172a; -fx-background-color: #f1f5f9; -fx-padding: 5 10 5 10; "
                     + "-fx-border-color: #cbd5e1; -fx-border-radius: 4; -fx-background-radius: 4;");
         } else {
             val.setStyle("-fx-font-size: 13px; -fx-font-weight: bold; -fx-text-fill: #0f172a;");

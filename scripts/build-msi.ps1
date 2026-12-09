@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "1.0.1",
+    [string]$Version = "2.0.0",
     [switch]$SkipTests
 )
 
@@ -37,14 +37,37 @@ $jpackage = Find-JPackage
 
 Push-Location $projectRoot
 try {
-    Write-Output "[1/4] Compilando e empacotando JAR (Edicao Cliente v$Version)..."
-    $mvnArgs = @("package")
+    $preCleanImage = Join-Path $projectRoot "target\jpackage-image"
+    if (Test-Path $preCleanImage) {
+        & attrib -R "$preCleanImage\*" /S /D 2>$null | Out-Null
+        Remove-Item $preCleanImage -Recurse -Force
+    }
+
+    Write-Output "[1/5] Compilando e empacotando JAR (Edicao Open Source v$Version)..."
+    $mvnArgs = @("clean", "package")
     if ($SkipTests) { $mvnArgs += "-DskipTests" }
     & $mvn @mvnArgs
     if ($LASTEXITCODE -ne 0) { throw "Build Maven falhou com codigo $LASTEXITCODE" }
 
-    $jarFile = Join-Path $projectRoot "target\agenda-adv-javafx-1.0.0.jar"
+    $jarName = "agenda-adv-javafx-$Version.jar"
+    $jarFile = Join-Path $projectRoot "target\$jarName"
     if (-not (Test-Path $jarFile)) { throw "JAR nao encontrado: $jarFile" }
+
+    Write-Output "[2/5] Auditoria anti-vazamento do JAR publico..."
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($jarFile)
+    try {
+        $leaks = $zip.Entries | Where-Object {
+            $_.FullName -match "(^|/)security\.properties$|^seed/|\.xlsx$|\.xls$|\.pdf$|\.db$"
+        }
+        if ($leaks) {
+            $leakList = ($leaks | ForEach-Object { $_.FullName }) -join ", "
+            throw "ABORTADO! Arquivos sensiveis detectados dentro do JAR publico: $leakList"
+        }
+        Write-Output "OK: Nenhum arquivo privado/sensivel encontrado no JAR publico."
+    } finally {
+        $zip.Dispose()
+    }
 
     $stageInput = Join-Path $projectRoot "target\jpackage-input"
     $stageImage = Join-Path $projectRoot "target\jpackage-image"
@@ -54,24 +77,24 @@ try {
     if (Test-Path $stageImage) { Remove-Item $stageImage -Recurse -Force }
     New-Item -ItemType Directory -Path $stageInput, $stageImage, $distDir -Force | Out-Null
 
-    Copy-Item $jarFile (Join-Path $stageInput "agenda-adv-javafx-1.0.0.jar")
+    Copy-Item $jarFile (Join-Path $stageInput $jarName)
 
-    Write-Output "[2/4] Gerando app-image limpo..."
+    Write-Output "[3/5] Gerando app-image limpo..."
     & $jpackage `
         --type app-image `
         --name "AgendaAdv" `
         --app-version $Version `
-        --vendor "AgendaAdv Advocacia" `
-        --description "AgendaAdv - Gestao de Clientes e Credenciais Gov.br" `
+        --vendor "AgendaAdv Open Source" `
+        --description "AgendaAdv - Cofre-CRM Criptografado para Escritorios de Advocacia" `
         --icon (Join-Path $projectRoot "src\main\resources\icons\app_icon.ico") `
         --input $stageInput `
-        --main-jar "agenda-adv-javafx-1.0.0.jar" `
+        --main-jar $jarName `
         --main-class "br.adv.agenda.Launcher" `
         --java-options "--enable-native-access=ALL-UNNAMED" `
         --dest $stageImage
     if ($LASTEXITCODE -ne 0) { throw "jpackage app-image falhou com codigo $LASTEXITCODE" }
 
-    Write-Output "[3/4] Aplicando win.norestart=true (UTF-8 sem BOM)..."
+    Write-Output "[4/5] Aplicando win.norestart=true (UTF-8 sem BOM)..."
     $cfgPath = Join-Path $stageImage "AgendaAdv\app\AgendaAdv.cfg"
     $cfgText = [System.IO.File]::ReadAllText($cfgPath).TrimStart([char]0xFEFF)
     if ($cfgText -notmatch "win\.norestart=true") {
@@ -85,13 +108,13 @@ try {
     $generatedMsi = Join-Path $tempInstallerDir "AgendaAdv-$Version.msi"
     if (Test-Path $generatedMsi) { Remove-Item $generatedMsi -Force }
 
-    Write-Output "[4/4] Gerando instalador MSI (Edicao Cliente)..."
+    Write-Output "[5/5] Gerando instalador MSI (Edicao Open Source)..."
     & $jpackage `
         --type msi `
         --name "AgendaAdv" `
         --app-version $Version `
-        --vendor "AgendaAdv Advocacia" `
-        --description "AgendaAdv - Gestao de Clientes e Credenciais Gov.br" `
+        --vendor "AgendaAdv Open Source" `
+        --description "AgendaAdv - Cofre-CRM Criptografado para Escritorios de Advocacia" `
         --icon (Join-Path $projectRoot "src\main\resources\icons\app_icon.ico") `
         --app-image (Join-Path $stageImage "AgendaAdv") `
         --win-per-user-install `
@@ -99,13 +122,13 @@ try {
         --win-menu `
         --win-menu-group "AgendaAdv" `
         --win-shortcut `
-        --win-upgrade-uuid "8F4B2C9A-5D1E-4A7B-9C3F-1E2D3C4B5A6F" `
+        --win-upgrade-uuid "4E9C7A2D-8B15-4F36-A9D2-7C6E5B4A3D10" `
         --dest $tempInstallerDir
     if ($LASTEXITCODE -ne 0) { throw "jpackage msi falhou com codigo $LASTEXITCODE" }
 
-    $finalMsi = Join-Path $distDir "AgendaAdv-Cliente-$Version.msi"
+    $finalMsi = Join-Path $distDir "AgendaAdv-$Version.msi"
     Copy-Item $generatedMsi $finalMsi -Force
-    Write-Output "SUCESSO! Instalador do cliente gerado em: $finalMsi"
+    Write-Output "SUCESSO! Instalador Open Source gerado em: $finalMsi"
 } finally {
     Pop-Location
 }

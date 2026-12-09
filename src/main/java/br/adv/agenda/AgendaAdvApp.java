@@ -5,11 +5,14 @@ import br.adv.agenda.db.DatabaseManager;
 import br.adv.agenda.model.AvisoCliente;
 import br.adv.agenda.model.ClienteRecord;
 import br.adv.agenda.model.ColunaDinamica;
+import br.adv.agenda.model.CredencialCliente;
 import br.adv.agenda.model.HistoricoEdicao;
 import br.adv.agenda.model.HistoricoVisita;
+import br.adv.agenda.model.TagCliente;
 import br.adv.agenda.security.FieldEncryptionService;
 import br.adv.agenda.security.JwtJweTokenService;
 import br.adv.agenda.security.UnauthorizedSessionException;
+import br.adv.agenda.security.VaultConfigService;
 import br.adv.agenda.service.BackupService;
 import br.adv.agenda.service.ClienteService;
 import br.adv.agenda.service.ExcelService;
@@ -74,11 +77,13 @@ import java.util.stream.Collectors;
  */
 public class AgendaAdvApp extends Application {
 
-    private static final String CONFIG_COLUMN_ORDER = "table_column_order_v1";
+    private static final String CONFIG_COLUMN_ORDER = "table_column_order_v2";
+    private static final String CONFIG_SESSION_TIMEOUT = "session_timeout_minutes";
 
     private Stage mainStage;
     private Stage splashStage;
 
+    private VaultConfigService vaultConfigService;
     private DatabaseManager dbManager;
     private FieldEncryptionService cryptoService;
     private JwtJweTokenService tokenService;
@@ -94,6 +99,7 @@ public class AgendaAdvApp extends Application {
     private final ObservableList<ClienteRecord> displayedList = FXCollections.observableArrayList();
     private final Set<String> recurringCpfHmacs = new HashSet<>();
     private List<ColunaDinamica> dynamicColumns = new ArrayList<>();
+    private List<TagCliente> availableTags = new ArrayList<>();
 
     // Controle de Avisos / Alertas e Gatilho (Scheduler)
     private final ObservableList<AvisoCliente> allAvisosList = FXCollections.observableArrayList();
@@ -107,7 +113,7 @@ public class AgendaAdvApp extends Application {
     private VBox homeDashboardView;
     private BorderPane clientesListView;
     private BorderPane notificationsView;
-    private VBox settingsView;
+    private ScrollPane settingsView;
 
     private Button navBtnHome;
     private Button navBtnClientes;
@@ -125,9 +131,8 @@ public class AgendaAdvApp extends Application {
     private boolean maskPasswords = false;
     private Button btnToggleMask;
 
-    private ComboBox<String> cmbFilterStamp;
-    private ComboBox<String> cmbFilterMonth;
-    private ComboBox<String> cmbFilterPage;
+    private ComboBox<String> cmbFilterStatus;
+    private ComboBox<String> cmbFilterTag;
     private ComboBox<String> cmbFilterVisit;
     private ComboBox<String> cmbFilterSituation;
     private ComboBox<String> cmbFilterDynamicCol;
@@ -142,12 +147,12 @@ public class AgendaAdvApp extends Application {
 
     // Controles do Painel Principal (Home Dashboard)
     private Label lblKpiTotalVal;
-    private Label lblKpiOrangeVal;
-    private Label lblKpiBlueVal;
+    private Label lblKpiActiveVal;
+    private Label lblKpiPendingVal;
     private Label lblKpiAlertsVal;
-    private ProgressBar progressAuditBar;
-    private Label lblProgressAuditPct;
-    private FlowPane pagesFlowPane;
+    private ProgressBar progressActiveBar;
+    private Label lblProgressActivePct;
+    private FlowPane tagsFlowPane;
     private VBox recentVisitsContainer;
 
     private final AtomicBoolean backupExecutedOnExit = new AtomicBoolean(false);
@@ -158,7 +163,7 @@ public class AgendaAdvApp extends Application {
     public void start(Stage primaryStage) {
         Application.setUserAgentStylesheet(new PrimerLight().getUserAgentStylesheet());
         this.mainStage = primaryStage;
-        this.mainStage.setTitle("AgendaAdv • Gestão de Clientes e Credenciais Gov.br");
+        this.mainStage.setTitle("AgendaAdv • Cofre-CRM Criptografado para Escritórios");
         SoundAndIconHelper.applyAppIcon(this.mainStage);
 
         Thread.currentThread().setUncaughtExceptionHandler((thread, throwable) -> {
@@ -181,25 +186,40 @@ public class AgendaAdvApp extends Application {
                     "ERR-UI-FXTHREAD-99", "Erro Inesperado na Operação", throwable));
         });
 
-        try {
-            this.cryptoService = new FieldEncryptionService();
-            this.tokenService = new JwtJweTokenService();
-            this.dbManager = new DatabaseManager();
-            this.excelService = new ExcelService();
-            this.clienteService = new ClienteService(dbManager, cryptoService, tokenService, excelService);
-            this.backupService = new BackupService(dbManager);
-            this.printFichaService = new PrintFichaService(tokenService, clienteService);
-            this.updateService = new UpdateService(backupService);
+        this.vaultConfigService = new VaultConfigService();
+        this.excelService = new ExcelService();
 
-            String savedMirror = clienteService.obterConfiguracao("mirror_backup_folder", "");
-            backupService.setMirrorBackupFolder(savedMirror);
-        } catch (Throwable ex) {
-            AppDiagnostics.logError("ERR-UI-START-01",
-                    "Falha crítica ao inicializar serviços e banco de dados criptografado na abertura", ex);
-            showDetailedExceptionAlert("ERR-UI-START-01",
-                    "Falha ao Inicializar Banco de Dados / Serviços do Sistema", ex);
-            return;
+        this.mainStage.setOnCloseRequest(e -> {
+            e.consume();
+            showShutdownBackupProgressAndExit();
+        });
+        Runtime.getRuntime().addShutdownHook(new Thread(this::executeBackupOnce));
+
+        if (!vaultConfigService.isVaultInitialized()) {
+            showFirstRunSetupWizard();
+        } else {
+            showSplashScreen(null);
         }
+    }
+
+    private void initializeServicesWithDek(String dekHex) {
+        this.cryptoService = new FieldEncryptionService(dekHex);
+        this.tokenService = new JwtJweTokenService(dekHex);
+        this.dbManager = new DatabaseManager(dekHex);
+        this.clienteService = new ClienteService(dbManager, cryptoService, tokenService);
+        this.backupService = new BackupService(dbManager);
+        this.printFichaService = new PrintFichaService(tokenService, clienteService);
+        this.updateService = new UpdateService(backupService);
+
+        String savedMirror = clienteService.obterConfiguracao("mirror_backup_folder", "");
+        backupService.setMirrorBackupFolder(savedMirror);
+
+        int savedTimeout = 0;
+        try {
+            savedTimeout = Integer.parseInt(clienteService.obterConfiguracao(CONFIG_SESSION_TIMEOUT, "0").trim());
+        } catch (Exception ignored) {
+        }
+        tokenService.setSessionTtlMinutes(savedTimeout);
 
         tokenService.setOnSessionExpiredCallback(() -> Platform.runLater(() -> {
             stopAlertScheduler();
@@ -214,13 +234,7 @@ public class AgendaAdvApp extends Application {
             }
         }));
 
-        this.mainStage.setOnCloseRequest(e -> {
-            e.consume();
-            showShutdownBackupProgressAndExit();
-        });
-        Runtime.getRuntime().addShutdownHook(new Thread(this::executeBackupOnce));
-
-        showSplashScreen(null);
+        tokenService.issueSessionTokenForAuthenticatedVault();
     }
 
     private boolean isUnauthorizedSessionThrowable(Throwable throwable) {
@@ -366,7 +380,188 @@ public class AgendaAdvApp extends Application {
     }
 
     // =========================================================================
-    // 1. SPLASH SCREEN ELEGANTE PEDINDO A SENHA DE ACESSO
+    // 0. WIZARD DE PRIMEIRO ACESSO (CRIAÇÃO DO COFRE + SENHA MESTRA + DEMO/IMPORT)
+    // =========================================================================
+    private void showFirstRunSetupWizard() {
+        Stage wizard = new Stage();
+        wizard.setTitle("AgendaAdv v" + UpdateService.CURRENT_VERSION + " — Configuração Inicial do Cofre");
+        SoundAndIconHelper.applyAppIcon(wizard);
+        wizard.setOnCloseRequest(e -> Platform.exit());
+
+        VBox card = new VBox(16);
+        card.setPadding(new Insets(26, 32, 26, 32));
+        card.setStyle("-fx-background-color: #ffffff;");
+
+        StackPane badgeIcon = new StackPane(UiIcons.shield(28, "#2563eb"));
+        badgeIcon.setPrefSize(52, 52);
+        badgeIcon.setMaxSize(52, 52);
+        badgeIcon.setStyle("-fx-background-color: #eff6ff; -fx-background-radius: 26; -fx-border-color: #bfdbfe; -fx-border-radius: 26;");
+
+        Label lblHeader = new Label("Bem-vindo ao AgendaAdv");
+        lblHeader.setStyle("-fx-font-size: 22px; -fx-font-weight: bold; -fx-text-fill: #0f172a;");
+        Label lblSub = new Label("Configure seu cofre criptografado local em menos de 1 minuto (SQLCipher + AES-256-GCM).");
+        lblSub.setWrapText(true);
+        lblSub.setStyle("-fx-font-size: 12px; -fx-text-fill: #64748b;");
+
+        HBox headerRow = new HBox(14, badgeIcon, new VBox(2, lblHeader, lblSub));
+        headerRow.setAlignment(Pos.CENTER_LEFT);
+
+        // Passo 1 & 2: Perfil + Senha Mestra
+        TextField txtOfficeName = new TextField();
+        txtOfficeName.setPromptText("Ex: Escritório Silva & Associados (usado nas fichas impressas)");
+        txtOfficeName.setPrefHeight(38);
+
+        PasswordField pwdMaster = new PasswordField();
+        pwdMaster.setPromptText("Crie sua Senha Mestra (mín. 4 caracteres, recomendado 8+)...");
+        pwdMaster.setPrefHeight(38);
+
+        PasswordField pwdConfirm = new PasswordField();
+        pwdConfirm.setPromptText("Confirme a Senha Mestra...");
+        pwdConfirm.setPrefHeight(38);
+
+        ProgressBar pbStrength = new ProgressBar(0.0);
+        pbStrength.setPrefWidth(Double.MAX_VALUE);
+        pbStrength.setPrefHeight(8);
+        Label lblStrength = new Label("Força da senha: digite uma senha para avaliar");
+        lblStrength.setStyle("-fx-font-size: 11px; -fx-text-fill: #64748b;");
+
+        pwdMaster.textProperty().addListener((obs, o, n) -> {
+            int score = VaultConfigService.evaluatePasswordScore(n);
+            pbStrength.setProgress(score / 4.0);
+            String[] labels = {"Muito curta", "Fraca", "Razoável", "Boa", "Forte"};
+            String[] colors = {"#dc2626", "#ea580c", "#d97706", "#2563eb", "#16a34a"};
+            lblStrength.setText("Força da senha: " + labels[score]);
+            lblStrength.setStyle("-fx-font-size: 11px; -fx-font-weight: bold; -fx-text-fill: " + colors[score] + ";");
+        });
+
+        // Escolha de ponto de partida
+        ToggleGroup startModeGroup = new ToggleGroup();
+        RadioButton rbDemo = new RadioButton("Carregar 12 clientes fictícios de demonstração (ideal para testar)");
+        rbDemo.setToggleGroup(startModeGroup);
+        rbDemo.setSelected(true);
+
+        RadioButton rbEmpty = new RadioButton("Começar com cadastro vazio (pronto para uso real)");
+        rbEmpty.setToggleGroup(startModeGroup);
+
+        RadioButton rbImport = new RadioButton("Importar minha planilha Excel (.xlsx) ou CSV (.csv) ao entrar");
+        rbImport.setToggleGroup(startModeGroup);
+
+        VBox startModeBox = new VBox(8,
+                new Label("Como deseja iniciar?") {{ setStyle("-fx-font-weight: bold; -fx-font-size: 12px; -fx-text-fill: #1e293b;"); }},
+                rbDemo, rbEmpty, rbImport
+        );
+        startModeBox.setPadding(new Insets(12));
+        startModeBox.setStyle("-fx-background-color: #f8fafc; -fx-background-radius: 10; -fx-border-color: #e2e8f0; -fx-border-radius: 10;");
+
+        Label lblError = new Label();
+        lblError.setStyle("-fx-text-fill: #dc2626; -fx-font-size: 12px; -fx-font-weight: bold;");
+
+        Button btnCreateVault = new Button("Criar Cofre Criptografado", UiIcons.check(16, "#ffffff"));
+        btnCreateVault.setStyle("-fx-background-color: #2563eb; -fx-text-fill: white; -fx-font-weight: bold; -fx-padding: 10 22 10 22; -fx-background-radius: 10; -fx-cursor: hand;");
+
+        VBox stepForm = new VBox(12,
+                new Label("Nome do Escritório / Profissional:") {{ setStyle("-fx-font-weight: bold; -fx-font-size: 12px;"); }},
+                txtOfficeName,
+                new Label("Senha Mestra de Acesso:") {{ setStyle("-fx-font-weight: bold; -fx-font-size: 12px;"); }},
+                pwdMaster,
+                pwdConfirm,
+                new VBox(4, pbStrength, lblStrength),
+                startModeBox,
+                lblError,
+                new HBox(btnCreateVault) {{ setAlignment(Pos.CENTER_RIGHT); }}
+        );
+
+        // Passo 3: Chave de Recuperação (exibida após criar o cofre)
+        VBox stepRecovery = new VBox(14);
+        stepRecovery.setVisible(false);
+        stepRecovery.setManaged(false);
+
+        btnCreateVault.setOnAction(e -> {
+            String office = txtOfficeName.getText() != null && !txtOfficeName.getText().isBlank()
+                    ? txtOfficeName.getText().trim() : "Meu Escritório";
+            String p1 = pwdMaster.getText() != null ? pwdMaster.getText().trim() : "";
+            String p2 = pwdConfirm.getText() != null ? pwdConfirm.getText().trim() : "";
+            if (p1.length() < 4) {
+                lblError.setText("A senha mestra deve ter pelo menos 4 caracteres.");
+                return;
+            }
+            if (!p1.equals(p2)) {
+                lblError.setText("As senhas digitadas não coincidem.");
+                return;
+            }
+            try {
+                VaultConfigService.VaultInitResult initRes = vaultConfigService.initializeNewVault(office, p1);
+                initializeServicesWithDek(initRes.dekHex());
+                clienteService.salvarConfiguracao("office_header_name", office.toUpperCase() + " — FICHA DO CLIENTE");
+
+                boolean loadDemo = rbDemo.isSelected();
+                boolean openImport = rbImport.isSelected();
+                if (loadDemo) {
+                    clienteService.carregarDadosDemonstracao();
+                }
+
+                // Mostra tela final com a Chave de Recuperação
+                stepForm.setVisible(false);
+                stepForm.setManaged(false);
+                stepRecovery.setVisible(true);
+                stepRecovery.setManaged(true);
+
+                Label lblOk = new Label("✓ Cofre criptografado criado com sucesso!");
+                lblOk.setStyle("-fx-font-size: 16px; -fx-font-weight: bold; -fx-text-fill: #15803d;");
+
+                Label lblWarn = new Label("GUARDE SUA CHAVE DE RECUPERAÇÃO EM LOCAL SEGURO.\n"
+                        + "Como o AgendaAdv é 100% offline e criptografado, esta chave permite redefinir sua senha mestra caso você a esqueça:");
+                lblWarn.setWrapText(true);
+                lblWarn.setStyle("-fx-font-size: 12px; -fx-text-fill: #334155;");
+
+                TextField txtRecKey = new TextField(initRes.recoveryKeyFormatted());
+                txtRecKey.setEditable(false);
+                txtRecKey.setStyle("-fx-font-family: 'Consolas', monospace; -fx-font-size: 15px; -fx-font-weight: bold; "
+                        + "-fx-alignment: center; -fx-background-color: #fffbeb; -fx-border-color: #f59e0b; -fx-border-radius: 8; -fx-background-radius: 8; -fx-padding: 10;");
+
+                Button btnCopyRec = new Button("Copiar Chave de Recuperação", UiIcons.copy(14, "#1e293b"));
+                btnCopyRec.setStyle("-fx-cursor: hand; -fx-font-weight: bold;");
+                btnCopyRec.setOnAction(ev -> {
+                    ClipboardContent cc = new ClipboardContent();
+                    cc.putString(initRes.recoveryKeyFormatted());
+                    Clipboard.getSystemClipboard().setContent(cc);
+                    btnCopyRec.setText("✓ Chave copiada!");
+                });
+
+                Button btnEnterApp = new Button("Abrir AgendaAdv Agora", UiIcons.arrowRight(16, "#ffffff"));
+                btnEnterApp.setStyle("-fx-background-color: #16a34a; -fx-text-fill: white; -fx-font-weight: bold; -fx-padding: 10 22 10 22; -fx-background-radius: 10; -fx-cursor: hand;");
+                btnEnterApp.setOnAction(ev -> {
+                    wizard.close();
+                    openMainApplicationWindow();
+                    if (openImport) {
+                        Platform.runLater(this::openGenericImportModal);
+                    }
+                });
+
+                HBox recActions = new HBox(12, btnCopyRec, new Region() {{ HBox.setHgrow(this, Priority.ALWAYS); }}, btnEnterApp);
+                recActions.setAlignment(Pos.CENTER_LEFT);
+
+                stepRecovery.getChildren().setAll(lblOk, lblWarn, txtRecKey, recActions);
+            } catch (Exception ex) {
+                AppDiagnostics.logError("ERR-UI-WIZARD-01", "Falha ao criar cofre inicial", ex);
+                lblError.setText("Erro ao criar cofre: " + ex.getMessage());
+            }
+        });
+
+        card.getChildren().addAll(headerRow, new Separator(), stepForm, stepRecovery);
+        ScrollPane sp = new ScrollPane(card);
+        sp.setFitToWidth(true);
+        sp.setStyle("-fx-background-color: white;");
+
+        Scene scene = new Scene(sp, 580, 590);
+        wizard.setScene(scene);
+        wizard.centerOnScreen();
+        wizard.show();
+        Platform.runLater(txtOfficeName::requestFocus);
+    }
+
+    // =========================================================================
+    // 1. SPLASH SCREEN ELEGANTE PEDINDO A SENHA MESTRA DO COFRE
     // =========================================================================
     private void showSplashScreen(String warningMsg) {
         stopAlertScheduler();
@@ -385,7 +580,8 @@ public class AgendaAdvApp extends Application {
         splashStage.setTitle("AgendaAdv — Acesso");
         SoundAndIconHelper.applyAppIcon(splashStage);
 
-        Label lblBadge = new Label("AGENDA ADVOCACIA • ACESSO RESTRITO");
+        String officeName = vaultConfigService != null ? vaultConfigService.getOfficeName() : "AgendaAdv";
+        Label lblBadge = new Label("COFRE CRIPTOGRAFADO • v" + UpdateService.CURRENT_VERSION);
         lblBadge.setStyle("-fx-text-fill: #94a3b8; -fx-font-size: 10px; -fx-font-weight: bold; -fx-letter-spacing: 1px;");
 
         Region topSpacer = new Region();
@@ -408,18 +604,18 @@ public class AgendaAdvApp extends Application {
         Label lblAppName = new Label("AgendaAdv");
         lblAppName.setStyle("-fx-font-size: 26px; -fx-font-weight: bold; -fx-text-fill: #f8fafc;");
 
-        Label lblTagline = new Label("Gestão de Clientes e Credenciais Gov.br");
-        lblTagline.setStyle("-fx-font-size: 12px; -fx-text-fill: #94a3b8;");
+        Label lblTagline = new Label(officeName);
+        lblTagline.setStyle("-fx-font-size: 13px; -fx-text-fill: #cbd5e1;");
 
         PasswordField pwdField = new PasswordField();
-        pwdField.setPromptText("Senha de acesso...");
+        pwdField.setPromptText("Senha mestra...");
         pwdField.setPrefHeight(44);
         pwdField.setStyle("-fx-background-color: #1e293b; -fx-text-fill: #f8fafc; -fx-prompt-text-fill: #64748b; "
                 + "-fx-border-color: #334155; -fx-border-radius: 10; -fx-background-radius: 10; -fx-font-size: 14px; -fx-padding: 0 14 0 14;");
         HBox.setHgrow(pwdField, Priority.ALWAYS);
 
         TextField txtVisiblePwd = new TextField();
-        txtVisiblePwd.setPromptText("Senha de acesso...");
+        txtVisiblePwd.setPromptText("Senha mestra...");
         txtVisiblePwd.setPrefHeight(44);
         txtVisiblePwd.setStyle("-fx-background-color: #1e293b; -fx-text-fill: #f8fafc; -fx-prompt-text-fill: #64748b; "
                 + "-fx-border-color: #334155; -fx-border-radius: 10; -fx-background-radius: 10; -fx-font-size: 14px; -fx-padding: 0 14 0 14;");
@@ -460,19 +656,24 @@ public class AgendaAdvApp extends Application {
         passwordRow.setAlignment(Pos.CENTER);
         passwordRow.setMaxWidth(360);
 
-        Label lblFeedback = new Label(warningMsg != null ? warningMsg : "Digite a senha para acessar o painel");
+        Label lblFeedback = new Label(warningMsg != null ? warningMsg : "Digite sua senha mestra para desbloquear o cofre");
         lblFeedback.setStyle(warningMsg != null
                 ? "-fx-text-fill: #f87171; -fx-font-size: 11px; -fx-font-weight: bold;"
                 : "-fx-text-fill: #64748b; -fx-font-size: 11px;");
 
+        Hyperlink lnkRecover = new Hyperlink("Esqueceu a senha? Redefinir com Chave de Recuperação");
+        lnkRecover.setStyle("-fx-text-fill: #94a3b8; -fx-font-size: 11px; -fx-border-color: transparent;");
+        lnkRecover.setOnAction(e -> openRecoveryPasswordModal(splashStage));
+
         Runnable attemptUnlock = () -> {
             try {
-                tokenService.authenticateAndIssueToken(pwdField.getText());
+                String dekHex = vaultConfigService.unlockWithPassword(pwdField.getText());
+                initializeServicesWithDek(dekHex);
                 pwdField.clear();
                 splashStage.close();
                 openMainApplicationWindow();
             } catch (UnauthorizedSessionException ex) {
-                lblFeedback.setText("Senha incorreta. Tente novamente.");
+                lblFeedback.setText("Senha mestra incorreta. Tente novamente.");
                 lblFeedback.setStyle("-fx-text-fill: #f87171; -fx-font-size: 12px; -fx-font-weight: bold;");
                 pwdField.setStyle("-fx-background-color: #1e293b; -fx-text-fill: #f8fafc; "
                         + "-fx-border-color: #ef4444; -fx-border-radius: 10; -fx-background-radius: 10; -fx-font-size: 14px; -fx-padding: 0 14 0 14;");
@@ -496,10 +697,10 @@ public class AgendaAdvApp extends Application {
             else if (e.getCode() == KeyCode.ESCAPE) performShutdownBackupAndExit();
         });
 
-        VBox splashCard = new VBox(14, topBar, logoCircle, lblAppName, lblTagline, passwordRow, lblFeedback);
+        VBox splashCard = new VBox(12, topBar, logoCircle, lblAppName, lblTagline, passwordRow, lblFeedback, lnkRecover);
         splashCard.setAlignment(Pos.CENTER);
-        splashCard.setPadding(new Insets(22, 32, 28, 32));
-        splashCard.setPrefSize(480, 320);
+        splashCard.setPadding(new Insets(22, 32, 22, 32));
+        splashCard.setPrefSize(480, 345);
         splashCard.setStyle("-fx-background-color: linear-gradient(to bottom right, #0f172a, #1e293b); "
                 + "-fx-background-radius: 18; -fx-border-color: #334155; -fx-border-radius: 18; -fx-border-width: 1.5; "
                 + "-fx-effect: dropshadow(gaussian, rgba(0,0,0,0.45), 28, 0, 0, 10);");
@@ -517,7 +718,7 @@ public class AgendaAdvApp extends Application {
         splashRoot.setPadding(new Insets(20));
         splashRoot.setStyle("-fx-background-color: transparent;");
 
-        Scene scene = new Scene(splashRoot, 520, 360);
+        Scene scene = new Scene(splashRoot, 520, 385);
         scene.setFill(Color.TRANSPARENT);
         splashStage.setScene(scene);
         splashStage.centerOnScreen();
@@ -529,6 +730,70 @@ public class AgendaAdvApp extends Application {
 
         splashStage.show();
         Platform.runLater(pwdField::requestFocus);
+    }
+
+    private void openRecoveryPasswordModal(Stage owner) {
+        Stage dlg = new Stage();
+        SoundAndIconHelper.applyAppIcon(dlg);
+        dlg.initOwner(owner);
+        dlg.initModality(Modality.WINDOW_MODAL);
+        dlg.setTitle("Redefinir Senha Mestra via Chave de Recuperação");
+
+        TextField txtRecovery = new TextField();
+        txtRecovery.setPromptText("XXXX-XXXX-XXXX-XXXX-XXXX-XXXX");
+        txtRecovery.setStyle("-fx-font-family: 'Consolas', monospace;");
+
+        PasswordField pwdNew = new PasswordField();
+        pwdNew.setPromptText("Nova senha mestra...");
+
+        PasswordField pwdConf = new PasswordField();
+        pwdConf.setPromptText("Confirmar nova senha mestra...");
+
+        Label lblErr = new Label();
+        lblErr.setStyle("-fx-text-fill: #dc2626; -fx-font-size: 12px; -fx-font-weight: bold;");
+
+        Button btnCancel = new Button("Cancelar");
+        btnCancel.setOnAction(e -> dlg.close());
+
+        Button btnReset = new Button("Redefinir e Entrar", UiIcons.check(15, "#ffffff"));
+        btnReset.setStyle("-fx-background-color: #2563eb; -fx-text-fill: white; -fx-font-weight: bold; -fx-cursor: hand;");
+        btnReset.setOnAction(e -> {
+            String p1 = pwdNew.getText() != null ? pwdNew.getText().trim() : "";
+            String p2 = pwdConf.getText() != null ? pwdConf.getText().trim() : "";
+            if (p1.length() < 4) {
+                lblErr.setText("A nova senha deve ter pelo menos 4 caracteres.");
+                return;
+            }
+            if (!p1.equals(p2)) {
+                lblErr.setText("As novas senhas não coincidem.");
+                return;
+            }
+            try {
+                String dekHex = vaultConfigService.resetPasswordWithRecoveryKey(txtRecovery.getText(), p1);
+                initializeServicesWithDek(dekHex);
+                dlg.close();
+                if (splashStage != null && splashStage.isShowing()) {
+                    splashStage.close();
+                }
+                openMainApplicationWindow();
+                showToast("✓ Senha mestra redefinida com sucesso!");
+            } catch (Exception ex) {
+                lblErr.setText(ex.getMessage());
+            }
+        });
+
+        VBox box = new VBox(10,
+                new Label("Informe a Chave de Recuperação gerada na criação do cofre:"),
+                txtRecovery,
+                new Label("Nova Senha Mestra:"),
+                pwdNew,
+                pwdConf,
+                lblErr,
+                new HBox(10, new Region() {{ HBox.setHgrow(this, Priority.ALWAYS); }}, btnCancel, btnReset)
+        );
+        box.setPadding(new Insets(20));
+        dlg.setScene(new Scene(box, 440, 290));
+        dlg.show();
     }
 
     // =========================================================================
@@ -669,8 +934,7 @@ public class AgendaAdvApp extends Application {
 
     private void openNewClientRegistration() {
         ClienteRecord novo = new ClienteRecord();
-        novo.setPaginaAgenda("");
-        novo.setOrdemPagina(0);
+        novo.setStatus(ClienteRecord.STATUS_ATIVO);
         openEditClientModal(novo, true);
     }
 
@@ -816,7 +1080,7 @@ public class AgendaAdvApp extends Application {
                 ClienteRecord cli = av.getCliente() != null ? av.getCliente() : clientesByIdMap.get(av.getClienteId());
                 String nomeCli = cli != null ? cli.getNome() : "Cliente #" + av.getClienteId();
                 String cpfCli = cli != null ? cli.getCpfFormatado() : "—";
-                String senhaCli = (cli != null && !cli.getSenhaGov().isBlank()) ? cli.getSenhaGov() : "—";
+                String senhaCli = (cli != null && !cli.getSenhaPrincipal().isBlank()) ? cli.getSenhaPrincipal() : "—";
 
                 boolean dueNow = av.isVencidoOuNaHora();
                 Label badgeStatus = new Label(dueNow ? "🔔 DISPARADO" : "🕒 AGENDADO");
@@ -832,7 +1096,7 @@ public class AgendaAdvApp extends Application {
                 HBox cardTop = new HBox(10, badgeStatus, lblDataHora, topSp);
                 cardTop.setAlignment(Pos.CENTER_LEFT);
 
-                Label lblClientInfo = new Label(nomeCli + "  •  CPF: " + cpfCli + "  •  Senha Gov: " + senhaCli);
+                Label lblClientInfo = new Label(nomeCli + "  •  CPF: " + cpfCli + "  •  Credencial: " + senhaCli);
                 lblClientInfo.setStyle("-fx-font-weight: bold; -fx-font-size: 13px; -fx-text-fill: #0f172a;");
 
                 Label lblObs = new Label("Observação: " + av.getObservacaoAviso());
@@ -972,8 +1236,16 @@ public class AgendaAdvApp extends Application {
             addPopupClientRow(grid, r++, "CPF:", cli.getCpfFormatado(), () ->
                     copyToClipboardAndToast(chkCopyCpfDigitsOnly != null && chkCopyCpfDigitsOnly.isSelected()
                             ? cli.getCpfNumeros() : cli.getCpfFormatado(), "✓ CPF copiado!"));
-            addPopupClientRow(grid, r++, "Senha Gov.br:", cli.getSenhaGov().isBlank() ? "—" : cli.getSenhaGov(),
-                    cli.getSenhaGov().isBlank() ? null : () -> copyToClipboardAndToast(cli.getSenhaGov(), "✓ Senha Gov.br copiada!"));
+            if (cli.getCredenciais().isEmpty()) {
+                addPopupClientRow(grid, r++, "Credenciais:", "—", null);
+            } else {
+                for (CredencialCliente cred : cli.getCredenciais()) {
+                    String val = (cred.getUsuarioLogin().isBlank() ? "" : cred.getUsuarioLogin() + " | ") + cred.getSenha();
+                    addPopupClientRow(grid, r++, cred.getServico() + ":", val.isBlank() ? "—" : val,
+                            cred.getSenha().isBlank() ? null : () -> copyToClipboardAndToast(cred.getSenha(),
+                                    "✓ Senha de " + cred.getServico() + " copiada!"));
+                }
+            }
 
             for (ColunaDinamica col : dynamicColumns) {
                 String val = cli.getCustomFieldValue(col.getChaveJson());
@@ -982,9 +1254,10 @@ public class AgendaAdvApp extends Application {
                 }
             }
 
-            if (!cli.getPaginaAgenda().isBlank()) {
-                addPopupClientRow(grid, r++, "Página Agenda:", cli.getPaginaAgenda(), null);
+            if (!cli.getTags().isEmpty()) {
+                addPopupClientRow(grid, r++, "Tags / Áreas:", cli.getTagsResumo(), null);
             }
+            addPopupClientRow(grid, r++, "Status:", cli.getStatusLabel(), null);
             addPopupClientRow(grid, r++, "Última Visita:", cli.getUltimaVisitaFormatada(), null);
 
             clientDataCard.getChildren().add(grid);
@@ -1188,7 +1461,8 @@ public class AgendaAdvApp extends Application {
                 UiIcons.bell(22, "#d97706"),
                 new VBox(2,
                         new Label(cliente.getNome()) {{ setStyle("-fx-font-size: 15px; -fx-font-weight: bold; -fx-text-fill: #0f172a;"); }},
-                        new Label("CPF: " + cliente.getCpfFormatado() + " • Senha Gov: " + (cliente.getSenhaGov().isBlank() ? "—" : cliente.getSenhaGov())) {{
+                        new Label("CPF: " + cliente.getCpfFormatado() + " • Credencial: "
+                                + (cliente.getCredenciais().isEmpty() ? "—" : cliente.getCredenciaisResumo())) {{
                             setStyle("-fx-font-size: 12px; -fx-text-fill: #475569;");
                         }}
                 )
@@ -1312,7 +1586,8 @@ public class AgendaAdvApp extends Application {
         Label lblWelcome = new Label("Painel Principal");
         lblWelcome.setStyle("-fx-font-size: 24px; -fx-font-weight: bold; -fx-text-fill: #0f172a;");
 
-        Label lblSub = new Label("Visão geral dos clientes, alertas agendados e progresso de conferência da agenda física");
+        String officeSub = vaultConfigService != null ? vaultConfigService.getOfficeName() : "AgendaAdv";
+        Label lblSub = new Label(officeSub + " • Visão geral de clientes, credenciais criptografadas, tags e alertas");
         lblSub.setStyle("-fx-font-size: 13px; -fx-text-fill: #64748b;");
 
         VBox titleBox = new VBox(2, lblWelcome, lblSub);
@@ -1321,7 +1596,7 @@ public class AgendaAdvApp extends Application {
         HBox.setHgrow(headerSpacer, Priority.ALWAYS);
 
         TextField txtQuickHomeSearch = new TextField();
-        txtQuickHomeSearch.setPromptText("Busca rápida por Nome ou CPF (Enter)...");
+        txtQuickHomeSearch.setPromptText("Busca rápida por Nome, CPF ou Tag (Enter)...");
         txtQuickHomeSearch.setPrefWidth(320);
         txtQuickHomeSearch.setPrefHeight(38);
         txtQuickHomeSearch.setStyle("-fx-background-radius: 10; -fx-border-radius: 10;");
@@ -1347,11 +1622,11 @@ public class AgendaAdvApp extends Application {
         topRow.setAlignment(Pos.CENTER_LEFT);
 
         // 4 Cards Executivos (KPIs Clicáveis)
-        lblKpiTotalVal = new Label("537");
+        lblKpiTotalVal = new Label("0");
         VBox cardTotal = createKpiCard(
                 "Total de Clientes",
                 lblKpiTotalVal,
-                "Ver listagem de registros",
+                "Ver listagem completa",
                 UiIcons.users(22, "#2563eb"),
                 "#eff6ff", "#bfdbfe",
                 () -> {
@@ -1360,30 +1635,30 @@ public class AgendaAdvApp extends Application {
                 }
         );
 
-        lblKpiOrangeVal = new Label("537");
-        VBox cardOrange = createKpiCard(
-                "Leitura Original (Laranja)",
-                lblKpiOrangeVal,
-                "Nunca editados pelo usuário",
-                UiIcons.bookOpen(22, "#d97706"),
-                "#fffbeb", "#fde68a",
+        lblKpiActiveVal = new Label("0");
+        VBox cardActive = createKpiCard(
+                "Clientes Ativos",
+                lblKpiActiveVal,
+                "Em atendimento / acompanhamento",
+                UiIcons.check(22, "#059669"),
+                "#ecfdf5", "#a7f3d0",
                 () -> {
                     resetAllFilters();
-                    cmbFilterStamp.getSelectionModel().select(1);
+                    cmbFilterStatus.getSelectionModel().select(1);
                     switchView("CLIENTES");
                 }
         );
 
-        lblKpiBlueVal = new Label("0");
-        VBox cardBlue = createKpiCard(
-                "Revisados / Editados (Azul)",
-                lblKpiBlueVal,
-                "Editados ou confirmados",
-                UiIcons.check(22, "#1d4ed8"),
-                "#eff6ff", "#93c5fd",
+        lblKpiPendingVal = new Label("0");
+        VBox cardPending = createKpiCard(
+                "Pendentes",
+                lblKpiPendingVal,
+                "Aguardando ação ou documentos",
+                UiIcons.clock(22, "#d97706"),
+                "#fffbeb", "#fde68a",
                 () -> {
                     resetAllFilters();
-                    cmbFilterStamp.getSelectionModel().select(2);
+                    cmbFilterStatus.getSelectionModel().select(2);
                     switchView("CLIENTES");
                 }
         );
@@ -1392,30 +1667,31 @@ public class AgendaAdvApp extends Application {
         VBox cardAlerts = createKpiCard(
                 "Alertas Agendados",
                 lblKpiAlertsVal,
-                "Abrir seção de notificações",
-                UiIcons.bell(22, "#d97706"),
-                "#fef3c7", "#fcd34d",
+                "Abrir central de notificações",
+                UiIcons.bell(22, "#dc2626"),
+                "#fef2f2", "#fecaca",
                 () -> switchView("NOTIFICATIONS")
         );
 
-        HBox kpiRow = new HBox(16, cardTotal, cardOrange, cardBlue, cardAlerts);
+        HBox kpiRow = new HBox(16, cardTotal, cardActive, cardPending, cardAlerts);
         HBox.setHgrow(cardTotal, Priority.ALWAYS);
-        HBox.setHgrow(cardOrange, Priority.ALWAYS);
-        HBox.setHgrow(cardBlue, Priority.ALWAYS);
+        HBox.setHgrow(cardActive, Priority.ALWAYS);
+        HBox.setHgrow(cardPending, Priority.ALWAYS);
         HBox.setHgrow(cardAlerts, Priority.ALWAYS);
 
-        lblProgressAuditPct = new Label("0,0% dos registros conferidos");
-        lblProgressAuditPct.setStyle("-fx-font-weight: bold; -fx-font-size: 13px; -fx-text-fill: #1e293b;");
+        lblProgressActivePct = new Label("0 clientes cadastrados");
+        lblProgressActivePct.setStyle("-fx-font-weight: bold; -fx-font-size: 13px; -fx-text-fill: #1e293b;");
 
-        progressAuditBar = new ProgressBar(0.0);
-        progressAuditBar.setPrefWidth(Double.MAX_VALUE);
-        progressAuditBar.setPrefHeight(10);
+        progressActiveBar = new ProgressBar(0.0);
+        progressActiveBar.setPrefWidth(Double.MAX_VALUE);
+        progressActiveBar.setPrefHeight(10);
 
-        HBox quickActionsRow = new HBox(12,
+        HBox quickActionsRow = new HBox(10,
                 createQuickActionChip(UiIcons.plus(16, "#059669"), "Novo Cliente", this::openNewClientRegistration),
-                createQuickActionChip(UiIcons.bell(16, "#d97706"), "Ver Notificações", () -> switchView("NOTIFICATIONS")),
+                createQuickActionChip(UiIcons.downloadExcel(16, "#2563eb"), "Importar Excel / CSV", this::openGenericImportModal),
                 createQuickActionChip(UiIcons.downloadExcel(16, "#0284c7"), "Exportar Excel", this::handleExportExcel),
-                createQuickActionChip(UiIcons.settings(16, "#4f46e5"), "Colunas Extras", () -> switchView("SETTINGS")),
+                createQuickActionChip(UiIcons.bell(16, "#d97706"), "Notificações", () -> switchView("NOTIFICATIONS")),
+                createQuickActionChip(UiIcons.settings(16, "#4f46e5"), "Ajustes & Tags", () -> switchView("SETTINGS")),
                 createQuickActionChip(UiIcons.database(16, "#0f766e"), "Backup Agora", () -> {
                     Path p = backupService.createEncryptedBackup("manual");
                     if (p != null) {
@@ -1428,24 +1704,24 @@ public class AgendaAdvApp extends Application {
         );
         quickActionsRow.setAlignment(Pos.CENTER_LEFT);
 
-        VBox progressAndActionsCard = new VBox(12, lblProgressAuditPct, progressAuditBar, quickActionsRow);
+        VBox progressAndActionsCard = new VBox(12, lblProgressActivePct, progressActiveBar, quickActionsRow);
         progressAndActionsCard.setPadding(new Insets(18));
         progressAndActionsCard.setStyle("-fx-background-color: white; -fx-background-radius: 14; "
                 + "-fx-border-color: #e2e8f0; -fx-border-radius: 14;");
 
-        Label lblPagesTitle = new Label("📖 Páginas da Agenda Física");
-        lblPagesTitle.setStyle("-fx-font-size: 14px; -fx-font-weight: bold; -fx-text-fill: #0f172a;");
+        Label lblTagsTitle = new Label("🏷️ Áreas e Tags do Escritório");
+        lblTagsTitle.setStyle("-fx-font-size: 14px; -fx-font-weight: bold; -fx-text-fill: #0f172a;");
 
-        Label lblPagesHint = new Label("Clique em uma página para abrir os registros correspondentes da agenda:");
-        lblPagesHint.setStyle("-fx-font-size: 12px; -fx-text-fill: #64748b;");
+        Label lblTagsHint = new Label("Clique em uma tag para filtrar rapidamente os clientes correspondentes:");
+        lblTagsHint.setStyle("-fx-font-size: 12px; -fx-text-fill: #64748b;");
 
-        pagesFlowPane = new FlowPane(10, 10);
-        pagesFlowPane.setPadding(new Insets(6, 0, 0, 0));
+        tagsFlowPane = new FlowPane(10, 10);
+        tagsFlowPane.setPadding(new Insets(6, 0, 0, 0));
 
-        VBox pagesCard = new VBox(8, lblPagesTitle, lblPagesHint, pagesFlowPane);
-        pagesCard.setPadding(new Insets(18));
-        pagesCard.setStyle("-fx-background-color: white; -fx-background-radius: 14; -fx-border-color: #e2e8f0; -fx-border-radius: 14;");
-        HBox.setHgrow(pagesCard, Priority.ALWAYS);
+        VBox tagsCard = new VBox(8, lblTagsTitle, lblTagsHint, tagsFlowPane);
+        tagsCard.setPadding(new Insets(18));
+        tagsCard.setStyle("-fx-background-color: white; -fx-background-radius: 14; -fx-border-color: #e2e8f0; -fx-border-radius: 14;");
+        HBox.setHgrow(tagsCard, Priority.ALWAYS);
 
         Label lblRecentTitle = new Label("🕒 Últimos Clientes Consultados");
         lblRecentTitle.setStyle("-fx-font-size: 14px; -fx-font-weight: bold; -fx-text-fill: #0f172a;");
@@ -1457,7 +1733,7 @@ public class AgendaAdvApp extends Application {
         recentCard.setPadding(new Insets(18));
         recentCard.setStyle("-fx-background-color: white; -fx-background-radius: 14; -fx-border-color: #e2e8f0; -fx-border-radius: 14;");
 
-        HBox bottomSplit = new HBox(18, pagesCard, recentCard);
+        HBox bottomSplit = new HBox(18, tagsCard, recentCard);
         VBox.setVgrow(bottomSplit, Priority.ALWAYS);
 
         page.getChildren().addAll(topRow, kpiRow, progressAndActionsCard, bottomSplit);
@@ -1507,63 +1783,67 @@ public class AgendaAdvApp extends Application {
 
     private void refreshHomeDashboardData() {
         int total = masterList.size();
-        int blue = 0;
+        int ativos = 0;
+        int pendentes = 0;
+        int totalCreds = 0;
 
-        Map<String, int[]> pageStats = new LinkedHashMap<>();
+        Map<Integer, Integer> tagCounts = new HashMap<>();
         for (ClienteRecord r : masterList) {
-            if (r.isEditadoAzul()) blue++;
-            if (r.getPaginaAgenda() != null && !r.getPaginaAgenda().isBlank()) {
-                int[] st = pageStats.computeIfAbsent(r.getPaginaAgenda(), k -> new int[]{0, 0});
-                st[0]++;
-                if (r.isEditadoAzul()) st[1]++;
+            if (r.isAtivo()) ativos++;
+            else if (r.isPendente()) pendentes++;
+            totalCreds += r.getCredenciais().size();
+            for (TagCliente t : r.getTags()) {
+                tagCounts.merge(t.getId(), 1, Integer::sum);
             }
         }
 
-        int orange = total - blue;
-        double ratio = total > 0 ? (blue / (double) total) : 0.0;
+        double ratio = total > 0 ? (ativos / (double) total) : 0.0;
         long pendingAlerts = allAvisosList.stream().filter(AvisoCliente::isPendente).count();
 
         lblKpiTotalVal.setText(String.valueOf(total));
-        lblKpiOrangeVal.setText(String.valueOf(orange));
-        lblKpiBlueVal.setText(String.valueOf(blue));
+        lblKpiActiveVal.setText(String.valueOf(ativos));
+        lblKpiPendingVal.setText(String.valueOf(pendentes));
         if (lblKpiAlertsVal != null) {
             lblKpiAlertsVal.setText(String.valueOf(pendingAlerts));
         }
 
-        progressAuditBar.setProgress(ratio);
-        lblProgressAuditPct.setText(String.format("Progresso de Revisão: %.1f%% (%d de %d registros em Azul)",
-                ratio * 100.0, blue, total));
+        progressActiveBar.setProgress(ratio);
+        lblProgressActivePct.setText(total == 0
+                ? "Nenhum cliente cadastrado ainda — clique em 'Novo Cliente' ou 'Importar Excel / CSV'"
+                : String.format("Carteira Ativa: %.1f%% (%d ativos • %d pendentes • %d credenciais no cofre)",
+                ratio * 100.0, ativos, pendentes, totalCreds));
 
-        pagesFlowPane.getChildren().clear();
-        for (Map.Entry<String, int[]> entry : pageStats.entrySet()) {
-            String pageName = entry.getKey();
-            int pTotal = entry.getValue()[0];
-            int pBlue = entry.getValue()[1];
-            boolean allDone = pBlue == pTotal && pTotal > 0;
+        tagsFlowPane.getChildren().clear();
+        if (availableTags.isEmpty()) {
+            Label emptyTag = new Label("Nenhuma tag criada ainda. Crie tags em Ajustes.");
+            emptyTag.setStyle("-fx-text-fill: #94a3b8; -fx-font-size: 12px;");
+            tagsFlowPane.getChildren().add(emptyTag);
+        } else {
+            for (TagCliente tag : availableTags) {
+                int count = tagCounts.getOrDefault(tag.getId(), 0);
+                Circle dot = new Circle(5, Color.web(tag.getCorHex()));
+                Label lblTName = new Label(tag.getNome());
+                lblTName.setStyle("-fx-font-weight: bold; -fx-font-size: 13px; -fx-text-fill: #0f172a;");
 
-            Label lblPName = new Label(pageName);
-            lblPName.setStyle("-fx-font-weight: bold; -fx-font-size: 13px; -fx-text-fill: "
-                    + (allDone ? "#1e40af" : "#0f172a") + ";");
+                Label lblTCount = new Label(count + (count == 1 ? " cliente" : " clientes"));
+                lblTCount.setStyle("-fx-font-size: 11px; -fx-text-fill: #475569; -fx-font-weight: bold;");
 
-            Label lblPCount = new Label(pBlue + "/" + pTotal);
-            lblPCount.setStyle("-fx-font-size: 10px; -fx-text-fill: "
-                    + (pBlue > 0 ? "#2563eb" : "#b45309") + "; -fx-font-weight: bold;");
+                HBox top = new HBox(6, dot, lblTName);
+                top.setAlignment(Pos.CENTER_LEFT);
+                VBox chip = new VBox(3, top, lblTCount);
+                chip.setPadding(new Insets(10, 14, 10, 14));
+                chip.setCursor(Cursor.HAND);
+                chip.setStyle("-fx-background-color: #f8fafc; -fx-border-color: " + tag.getCorHex() + "55; "
+                        + "-fx-background-radius: 10; -fx-border-radius: 10; -fx-border-width: 1.2;");
+                Tooltip.install(chip, new Tooltip("Filtrar clientes com a tag '" + tag.getNome() + "'"));
 
-            VBox chip = new VBox(2, lblPName, lblPCount);
-            chip.setAlignment(Pos.CENTER);
-            chip.setPrefSize(86, 52);
-            chip.setCursor(Cursor.HAND);
-            chip.setStyle("-fx-background-color: " + (allDone ? "#dbeafe" : "#f8fafc") + "; "
-                    + "-fx-border-color: " + (pBlue > 0 ? "#93c5fd" : "#e2e8f0") + "; "
-                    + "-fx-background-radius: 10; -fx-border-radius: 10;");
-            Tooltip.install(chip, new Tooltip("Filtrar página '" + pageName + "' (" + pTotal + " clientes)"));
-
-            chip.setOnMouseClicked(e -> {
-                resetAllFilters();
-                cmbFilterPage.setValue(pageName);
-                switchView("CLIENTES");
-            });
-            pagesFlowPane.getChildren().add(chip);
+                chip.setOnMouseClicked(e -> {
+                    resetAllFilters();
+                    cmbFilterTag.setValue(tag.getNome());
+                    switchView("CLIENTES");
+                });
+                tagsFlowPane.getChildren().add(chip);
+            }
         }
 
         recentVisitsContainer.getChildren().clear();
@@ -1574,13 +1854,14 @@ public class AgendaAdvApp extends Application {
                 .toList();
 
         if (recent.isEmpty()) {
-            Label empty = new Label("Nenhuma consulta realizada ainda.\nAo copiar um CPF/Senha ou abrir um cliente, ele aparecerá aqui.");
+            Label empty = new Label("Nenhuma consulta realizada ainda.\nAo copiar um CPF/Credencial ou abrir um cliente, ele aparecerá aqui.");
             empty.setWrapText(true);
             empty.setStyle("-fx-text-fill: #94a3b8; -fx-font-size: 12px;");
             recentVisitsContainer.getChildren().add(empty);
         } else {
             for (ClienteRecord rec : recent) {
-                Circle dot = new Circle(5, Color.web(rec.isEditadoAzul() ? "#2563eb" : "#f59e0b"));
+                String dotColor = rec.isAtivo() ? "#16a34a" : (rec.isPendente() ? "#d97706" : "#64748b");
+                Circle dot = new Circle(5, Color.web(dotColor));
                 Label lblN = new Label(rec.getNome());
                 lblN.setStyle("-fx-font-weight: bold; -fx-font-size: 12px; -fx-text-fill: #0f172a;");
 
@@ -1721,7 +2002,7 @@ public class AgendaAdvApp extends Application {
         btnResetFilters.setStyle("-fx-background-color: #f1f5f9; -fx-background-radius: 8; -fx-border-color: #cbd5e1; -fx-border-radius: 8;");
         btnResetFilters.setOnAction(e -> resetAllFilters());
 
-        lblFilterCounter = new Label("30 / 537");
+        lblFilterCounter = new Label("0 / 0");
         lblFilterCounter.setStyle("-fx-background-color: #e2e8f0; -fx-text-fill: #1e293b; -fx-font-weight: bold; "
                 + "-fx-font-size: 12px; -fx-padding: 6 12 6 12; -fx-background-radius: 8;");
 
@@ -1736,23 +2017,17 @@ public class AgendaAdvApp extends Application {
         );
         rowSearch.setAlignment(Pos.CENTER_LEFT);
 
-        cmbFilterStamp = new ComboBox<>(FXCollections.observableArrayList(
-                "Carimbo: Todos",
-                "🟠 Laranja (Nunca Editados)",
-                "🔵 Azul (Editados)"
+        cmbFilterStatus = new ComboBox<>(FXCollections.observableArrayList(
+                "Status: Todos",
+                "🟢 Ativos",
+                "🟡 Pendentes",
+                "⚪ Arquivados"
         ));
-        cmbFilterStamp.getSelectionModel().selectFirst();
+        cmbFilterStatus.getSelectionModel().selectFirst();
 
-        cmbFilterMonth = new ComboBox<>(FXCollections.observableArrayList(
-                "Mês: Todos",
-                "Fevereiro (fev)",
-                "Março (mar)"
-        ));
-        cmbFilterMonth.getSelectionModel().selectFirst();
-
-        cmbFilterPage = new ComboBox<>();
-        cmbFilterPage.getItems().add("Página: Todas");
-        cmbFilterPage.getSelectionModel().selectFirst();
+        cmbFilterTag = new ComboBox<>();
+        cmbFilterTag.getItems().add("Tag: Todas");
+        cmbFilterTag.getSelectionModel().selectFirst();
 
         cmbFilterVisit = new ComboBox<>(FXCollections.observableArrayList(
                 "Visita: Qualquer data",
@@ -1765,10 +2040,10 @@ public class AgendaAdvApp extends Application {
 
         cmbFilterSituation = new ComboBox<>(FXCollections.observableArrayList(
                 "Situação: Todos",
-                "Com Senha Gov",
-                "Sem Senha Gov",
+                "Com Credenciais",
+                "Sem Credenciais",
                 "Com Alerta Agendado (Sino)",
-                "CPF Recorrente (+1 pág)"
+                "CPF Duplicado"
         ));
         cmbFilterSituation.getSelectionModel().selectFirst();
 
@@ -1780,6 +2055,12 @@ public class AgendaAdvApp extends Application {
         txtFilterDynamicVal.setPromptText("Filtrar valor...");
         txtFilterDynamicVal.setPrefWidth(135);
         txtFilterDynamicVal.setDisable(true);
+
+        Button btnImportSheet = new Button("Importar Excel / CSV", UiIcons.downloadExcel(14, "#1e40af"));
+        btnImportSheet.setCursor(Cursor.HAND);
+        btnImportSheet.setStyle("-fx-background-color: #eff6ff; -fx-text-fill: #1e40af; -fx-font-weight: bold; -fx-font-size: 12px; "
+                + "-fx-border-color: #bfdbfe; -fx-border-radius: 8; -fx-background-radius: 8;");
+        btnImportSheet.setOnAction(e -> openGenericImportModal());
 
         cmbFilterDynamicCol.valueProperty().addListener((obs, o, n) -> {
             boolean active = n != null && !n.startsWith("Coluna Extra:");
@@ -1794,23 +2075,23 @@ public class AgendaAdvApp extends Application {
         txtFilterDynamicVal.textProperty().addListener((obs, o, n) -> debounce.playFromStart());
 
         chkSearchExtras.selectedProperty().addListener((obs, o, n) -> applyFilters());
-        cmbFilterStamp.valueProperty().addListener((obs, o, n) -> applyFilters());
-        cmbFilterMonth.valueProperty().addListener((obs, o, n) -> {
-            updatePageFilterOptions();
-            applyFilters();
-        });
-        cmbFilterPage.valueProperty().addListener((obs, o, n) -> applyFilters());
+        cmbFilterStatus.valueProperty().addListener((obs, o, n) -> applyFilters());
+        cmbFilterTag.valueProperty().addListener((obs, o, n) -> applyFilters());
         cmbFilterVisit.valueProperty().addListener((obs, o, n) -> applyFilters());
         cmbFilterSituation.valueProperty().addListener((obs, o, n) -> applyFilters());
 
+        Region filterSpacer = new Region();
+        HBox.setHgrow(filterSpacer, Priority.ALWAYS);
+
         HBox rowFilters = new HBox(8,
-                cmbFilterStamp,
-                cmbFilterMonth,
-                cmbFilterPage,
+                cmbFilterStatus,
+                cmbFilterTag,
                 cmbFilterVisit,
                 cmbFilterSituation,
                 cmbFilterDynamicCol,
-                txtFilterDynamicVal
+                txtFilterDynamicVal,
+                filterSpacer,
+                btnImportSheet
         );
         rowFilters.setAlignment(Pos.CENTER_LEFT);
 
@@ -2000,15 +2281,13 @@ public class AgendaAdvApp extends Application {
 
             Map<String, TableColumn<ClienteRecord, ?>> columnsById = new LinkedHashMap<>();
 
-            // 1. COLUNA CARIMBO (ID: col_carimbo)
-            TableColumn<ClienteRecord, ClienteRecord> colStamp = new TableColumn<>("");
-            colStamp.setId("col_carimbo");
-            colStamp.setPrefWidth(48);
-            colStamp.setMinWidth(48);
-            colStamp.setMaxWidth(56);
-            colStamp.setCellValueFactory(p -> new SimpleObjectProperty<>(p.getValue()));
-            colStamp.setComparator(Comparator.comparing(ClienteRecord::getStatusCarimbo));
-            colStamp.setCellFactory(col -> new TableCell<>() {
+            // 1. COLUNA STATUS (ID: col_status)
+            TableColumn<ClienteRecord, ClienteRecord> colStatus = new TableColumn<>("Status");
+            colStatus.setId("col_status");
+            colStatus.setPrefWidth(98);
+            colStatus.setCellValueFactory(p -> new SimpleObjectProperty<>(p.getValue()));
+            colStatus.setComparator(Comparator.comparing(ClienteRecord::getStatus));
+            colStatus.setCellFactory(col -> new TableCell<>() {
                 @Override
                 protected void updateItem(ClienteRecord rec, boolean empty) {
                     super.updateItem(rec, empty);
@@ -2016,33 +2295,34 @@ public class AgendaAdvApp extends Application {
                         setGraphic(null);
                         return;
                     }
-                    boolean isAzul = rec.isEditadoAzul();
-                    Circle innerDot = new Circle(6, Color.web(isAzul ? "#2563eb" : "#f59e0b"));
-                    StackPane halo = new StackPane(innerDot);
-                    halo.setPrefSize(24, 24);
-                    halo.setMaxSize(24, 24);
-                    halo.setCursor(Cursor.HAND);
-                    halo.setStyle("-fx-background-color: " + (isAzul ? "#dbeafe" : "#fef3c7") + "; "
-                            + "-fx-background-radius: 12; -fx-border-color: " + (isAzul ? "#93c5fd" : "#fcd34d") + "; -fx-border-radius: 12;");
+                    String bg = rec.isAtivo() ? "#dcfce7" : (rec.isPendente() ? "#fef3c7" : "#f1f5f9");
+                    String fg = rec.isAtivo() ? "#166534" : (rec.isPendente() ? "#92400e" : "#475569");
+                    String bd = rec.isAtivo() ? "#86efac" : (rec.isPendente() ? "#fcd34d" : "#cbd5e1");
 
-                    String pagInfo = rec.getPaginaAgenda().isBlank() ? "Cadastro no sistema" : "Agenda física: " + rec.getPaginaAgenda();
-                    Tooltip tp = new Tooltip(isAzul
-                            ? "🔵 AZUL — Editado/Conferido pelo usuário em " + rec.getEditadoEmFormatado()
-                            + "\nOriginal: " + rec.getNomeOriginal() + " | " + rec.getCpfOriginal()
-                            : "🟠 LARANJA — Nunca editado pelo usuário (" + pagInfo + ")");
-                    Tooltip.install(halo, tp);
-
-                    halo.setOnMouseClicked(e -> openEditClientModal(rec, false));
+                    Label pill = new Label(rec.getStatusLabel());
+                    pill.setCursor(Cursor.HAND);
+                    pill.setStyle("-fx-background-color: " + bg + "; -fx-text-fill: " + fg + "; "
+                            + "-fx-font-weight: bold; -fx-font-size: 11px; -fx-padding: 3 10 3 10; "
+                            + "-fx-background-radius: 10; -fx-border-color: " + bd + "; -fx-border-radius: 10;");
+                    Tooltip.install(pill, new Tooltip("Clique para alternar status (Ativo → Pendente → Arquivado)"));
+                    pill.setOnMouseClicked(e -> {
+                        String next = rec.isAtivo() ? ClienteRecord.STATUS_PENDENTE
+                                : (rec.isPendente() ? ClienteRecord.STATUS_ARQUIVADO : ClienteRecord.STATUS_ATIVO);
+                        clienteService.atualizarStatusCliente(rec, next);
+                        applyFilters();
+                        refreshHomeDashboardData();
+                        showToast("✓ Status atualizado para " + rec.getStatusLabel() + ": " + rec.getNome());
+                    });
                     setAlignment(Pos.CENTER);
-                    setGraphic(halo);
+                    setGraphic(pill);
                 }
             });
-            columnsById.put(colStamp.getId(), colStamp);
+            columnsById.put(colStatus.getId(), colStatus);
 
             // 2. COLUNA NOME (ID: col_nome)
             TableColumn<ClienteRecord, String> colNome = new TableColumn<>("Nome");
             colNome.setId("col_nome");
-            colNome.setPrefWidth(250);
+            colNome.setPrefWidth(220);
             colNome.setCellValueFactory(p -> new SimpleStringProperty(p.getValue().getNome()));
             colNome.setCellFactory(col -> new TableCell<>() {
                 @Override
@@ -2061,7 +2341,7 @@ public class AgendaAdvApp extends Application {
             // 3. COLUNA CPF (ID: col_cpf)
             TableColumn<ClienteRecord, ClienteRecord> colCpf = new TableColumn<>("CPF");
             colCpf.setId("col_cpf");
-            colCpf.setPrefWidth(175);
+            colCpf.setPrefWidth(168);
             colCpf.setCellValueFactory(p -> new SimpleObjectProperty<>(p.getValue()));
             colCpf.setComparator(Comparator.comparing(ClienteRecord::getCpfFormatado));
             colCpf.setCellFactory(col -> new TableCell<>() {
@@ -2070,6 +2350,12 @@ public class AgendaAdvApp extends Application {
                     super.updateItem(rec, empty);
                     if (empty || rec == null) {
                         setGraphic(null);
+                        return;
+                    }
+                    if (rec.getCpfFormatado().isBlank()) {
+                        Label dash = new Label("—");
+                        dash.setStyle("-fx-text-fill: #cbd5e1;");
+                        setGraphic(dash);
                         return;
                     }
                     Label lbl = new Label(rec.getCpfFormatado());
@@ -2092,13 +2378,13 @@ public class AgendaAdvApp extends Application {
             });
             columnsById.put(colCpf.getId(), colCpf);
 
-            // 4. COLUNA SENHA GOV.BR (ID: col_senha)
-            TableColumn<ClienteRecord, ClienteRecord> colSenha = new TableColumn<>("Senha Gov.br");
-            colSenha.setId("col_senha");
-            colSenha.setPrefWidth(225);
-            colSenha.setCellValueFactory(p -> new SimpleObjectProperty<>(p.getValue()));
-            colSenha.setComparator(Comparator.comparing(ClienteRecord::getSenhaGov));
-            colSenha.setCellFactory(col -> new TableCell<>() {
+            // 4. COLUNA CREDENCIAIS / COFRE (ID: col_credenciais)
+            TableColumn<ClienteRecord, ClienteRecord> colCreds = new TableColumn<>("Credenciais");
+            colCreds.setId("col_credenciais");
+            colCreds.setPrefWidth(250);
+            colCreds.setCellValueFactory(p -> new SimpleObjectProperty<>(p.getValue()));
+            colCreds.setComparator(Comparator.comparing(ClienteRecord::getSenhaPrincipal));
+            colCreds.setCellFactory(col -> new TableCell<>() {
                 @Override
                 protected void updateItem(ClienteRecord rec, boolean empty) {
                     super.updateItem(rec, empty);
@@ -2106,37 +2392,101 @@ public class AgendaAdvApp extends Application {
                         setGraphic(null);
                         return;
                     }
-                    String raw = rec.getSenhaGov();
-                    if (raw == null || raw.isBlank()) {
+                    CredencialCliente primary = rec.getCredencialPrincipal();
+                    if (primary == null) {
                         Label dash = new Label("—");
                         dash.setStyle("-fx-text-fill: #cbd5e1;");
                         setGraphic(dash);
                         return;
                     }
 
-                    Label lbl = new Label(maskPasswords ? "••••••••••" : raw);
-                    lbl.setStyle("-fx-font-family: 'Consolas', monospace; -fx-font-size: 13px; -fx-font-weight: bold; -fx-text-fill: #0f766e;");
+                    String rawPwd = primary.getSenha();
+                    Label lblSvc = new Label(primary.getServico());
+                    lblSvc.setStyle("-fx-font-size: 10px; -fx-font-weight: bold; -fx-text-fill: #64748b;");
 
-                    Button btnCopy = createTableIconAction(UiIcons.copy(14, "#0f766e"), "Copiar Senha Gov.br");
-                    btnCopy.setOnAction(e -> {
-                        copyToClipboardAndToast(raw, "✓ Senha Gov.br de " + rec.getNome() + " copiada!");
-                        clienteService.registrarVisita(rec, "COPIA_SENHA_GOV");
-                        tableView.refresh();
-                    });
+                    Label lblPwd = new Label(rawPwd.isBlank() ? "(sem senha)" : (maskPasswords ? "••••••••••" : rawPwd));
+                    lblPwd.setStyle("-fx-font-family: 'Consolas', monospace; -fx-font-size: 12px; -fx-font-weight: bold; -fx-text-fill: #0f766e;");
+
+                    VBox textCol = new VBox(1, lblSvc, lblPwd);
+
+                    HBox rightBox = new HBox(4);
+                    rightBox.setAlignment(Pos.CENTER_RIGHT);
+
+                    if (rec.getCredenciais().size() > 1) {
+                        Label extraBadge = new Label("+" + (rec.getCredenciais().size() - 1));
+                        extraBadge.setStyle("-fx-background-color: #e0e7ff; -fx-text-fill: #3730a3; -fx-font-size: 10px; "
+                                + "-fx-font-weight: bold; -fx-padding: 2 6 2 6; -fx-background-radius: 8;");
+                        Tooltip.install(extraBadge, new Tooltip(rec.getCredenciais().size() + " credenciais cadastradas (abra a ficha para ver todas)"));
+                        rightBox.getChildren().add(extraBadge);
+                    }
+
+                    if (!rawPwd.isBlank()) {
+                        Button btnCopy = createTableIconAction(UiIcons.copy(14, "#0f766e"), "Copiar senha de " + primary.getServico());
+                        btnCopy.setOnAction(e -> {
+                            copyToClipboardAndToast(rawPwd, "✓ Senha (" + primary.getServico() + ") de " + rec.getNome() + " copiada!");
+                            clienteService.registrarVisita(rec, "COPIA_CREDENCIAL");
+                            tableView.refresh();
+                        });
+                        rightBox.getChildren().add(btnCopy);
+                    }
 
                     Region sp = new Region();
                     HBox.setHgrow(sp, Priority.ALWAYS);
-                    HBox box = new HBox(6, lbl, sp, btnCopy);
+                    HBox box = new HBox(6, textCol, sp, rightBox);
                     box.setAlignment(Pos.CENTER_LEFT);
                     setGraphic(box);
                 }
             });
-            columnsById.put(colSenha.getId(), colSenha);
+            columnsById.put(colCreds.getId(), colCreds);
 
-            // 5. COLUNA ÚLTIMA VISITA (ID: col_visita)
+            // 5. COLUNA TAGS (ID: col_tags)
+            TableColumn<ClienteRecord, ClienteRecord> colTags = new TableColumn<>("Tags");
+            colTags.setId("col_tags");
+            colTags.setPrefWidth(190);
+            colTags.setCellValueFactory(p -> new SimpleObjectProperty<>(p.getValue()));
+            colTags.setComparator(Comparator.comparing(ClienteRecord::getTagsResumo));
+            colTags.setCellFactory(col -> new TableCell<>() {
+                @Override
+                protected void updateItem(ClienteRecord rec, boolean empty) {
+                    super.updateItem(rec, empty);
+                    if (empty || rec == null) {
+                        setGraphic(null);
+                        return;
+                    }
+                    if (rec.getTags().isEmpty()) {
+                        Label dash = new Label("—");
+                        dash.setStyle("-fx-text-fill: #cbd5e1;");
+                        setGraphic(dash);
+                        return;
+                    }
+                    HBox box = new HBox(4);
+                    box.setAlignment(Pos.CENTER_LEFT);
+                    int shown = 0;
+                    for (TagCliente t : rec.getTags()) {
+                        if (shown >= 2) {
+                            Label more = new Label("+" + (rec.getTags().size() - shown));
+                            more.setStyle("-fx-background-color: #e2e8f0; -fx-text-fill: #334155; -fx-font-size: 10px; "
+                                    + "-fx-font-weight: bold; -fx-padding: 2 6 2 6; -fx-background-radius: 8;");
+                            box.getChildren().add(more);
+                            break;
+                        }
+                        Label badge = new Label(t.getNome());
+                        badge.setStyle("-fx-background-color: " + t.getCorHex() + "1f; -fx-text-fill: " + t.getCorHex() + "; "
+                                + "-fx-border-color: " + t.getCorHex() + "55; -fx-border-radius: 8; -fx-background-radius: 8; "
+                                + "-fx-font-size: 10px; -fx-font-weight: bold; -fx-padding: 2 7 2 7;");
+                        box.getChildren().add(badge);
+                        shown++;
+                    }
+                    Tooltip.install(box, new Tooltip(rec.getTagsResumo()));
+                    setGraphic(box);
+                }
+            });
+            columnsById.put(colTags.getId(), colTags);
+
+            // 6. COLUNA ÚLTIMA VISITA (ID: col_visita)
             TableColumn<ClienteRecord, ClienteRecord> colVisita = new TableColumn<>("Última Visita");
             colVisita.setId("col_visita");
-            colVisita.setPrefWidth(140);
+            colVisita.setPrefWidth(135);
             colVisita.setCellValueFactory(p -> new SimpleObjectProperty<>(p.getValue()));
             colVisita.setComparator(Comparator.comparing(
                     r -> r.getUltimaVisita() != null ? r.getUltimaVisita() : LocalDateTime.MIN));
@@ -2166,7 +2516,7 @@ public class AgendaAdvApp extends Application {
             });
             columnsById.put(colVisita.getId(), colVisita);
 
-            // 6. COLUNAS DINÂMICAS (Inclui automaticamente a coluna padrão "Observações"!)
+            // 7. COLUNAS DINÂMICAS (Inclui automaticamente a coluna padrão "Observações"!)
             for (ColunaDinamica dynCol : dynamicColumns) {
                 if (!dynCol.isVisivel()) continue;
                 TableColumn<ClienteRecord, String> tc = new TableColumn<>(dynCol.getTituloExibicao());
@@ -2176,12 +2526,12 @@ public class AgendaAdvApp extends Application {
                 columnsById.put(tc.getId(), tc);
             }
 
-            // 7. COLUNA AÇÕES (ÍCONES: SINO CRIAR AVISO, EDITAR, IMPRIMIR, CARIMBO)
+            // 8. COLUNA AÇÕES (ÍCONES: SINO CRIAR AVISO, EDITAR, IMPRIMIR)
             TableColumn<ClienteRecord, ClienteRecord> colActions = new TableColumn<>("");
             colActions.setId("col_acoes");
-            colActions.setPrefWidth(148);
-            colActions.setMinWidth(145);
-            colActions.setMaxWidth(155);
+            colActions.setPrefWidth(116);
+            colActions.setMinWidth(112);
+            colActions.setMaxWidth(124);
             colActions.setCellValueFactory(p -> new SimpleObjectProperty<>(p.getValue()));
             colActions.setCellFactory(col -> new TableCell<>() {
                 @Override
@@ -2196,15 +2546,15 @@ public class AgendaAdvApp extends Application {
                     Button btnBell = createTableIconAction(
                             pendingAlerts > 0 ? UiIcons.bellRing(15, "#d97706") : UiIcons.bell(15, "#64748b"),
                             pendingAlerts > 0
-                                    ? "Criar Aviso (" + pendingAlerts + " alerta(s) agendado(s) para este cliente)"
-                                    : "Criar Aviso / Alerta agendado para este cliente"
+                                    ? "Criar Aviso (" + pendingAlerts + " alerta(s) agendado(s))"
+                                    : "Criar Aviso / Alerta agendado"
                     );
                     if (pendingAlerts > 0) {
                         btnBell.setStyle("-fx-background-color: #fef3c7; -fx-background-radius: 6; -fx-border-color: #f59e0b; -fx-border-radius: 6; -fx-padding: 0;");
                     }
                     btnBell.setOnAction(e -> openCreateAlertModal(rec, null));
 
-                    Button btnEdit = createTableIconAction(UiIcons.edit(15, "#334155"), "Editar / Corrigir registro");
+                    Button btnEdit = createTableIconAction(UiIcons.edit(15, "#334155"), "Editar ficha e credenciais");
                     btnEdit.setOnAction(e -> {
                         clienteService.registrarVisita(rec, "ABERTURA_EDICAO");
                         tableView.refresh();
@@ -2214,60 +2564,12 @@ public class AgendaAdvApp extends Application {
                     Button btnPrint = createTableIconAction(UiIcons.printer(15, "#4f46e5"), "Imprimir ficha do cliente");
                     btnPrint.setOnAction(e -> abrirImpressaoParaCliente(rec));
 
-                    boolean isAzul = rec.isEditadoAzul();
-                    Button btnStamp = createTableIconAction(
-                            isAzul ? UiIcons.undo(15, "#d97706") : UiIcons.check(15, "#2563eb"),
-                            isAzul ? "Reverter carimbo para Laranja" : "Confirmar leitura física (Marcar Azul)"
-                    );
-                    btnStamp.setOnAction(e -> {
-                        String next = isAzul ? ClienteRecord.STATUS_LARANJA : ClienteRecord.STATUS_AZUL;
-                        clienteService.atualizarStatusCarimbo(rec, next);
-                        applyFilters();
-                        showToast(isAzul
-                                ? "Carimbo revertido para Laranja: " + rec.getNome()
-                                : "✓ Registro marcado como Conferido (Azul): " + rec.getNome());
-                    });
-
-                    HBox box = new HBox(5, btnBell, btnEdit, btnPrint, btnStamp);
+                    HBox box = new HBox(5, btnBell, btnEdit, btnPrint);
                     box.setAlignment(Pos.CENTER);
                     setGraphic(box);
                 }
             });
             columnsById.put(colActions.getId(), colActions);
-
-            // 8. COLUNA PÁGINA DA AGENDA — POR PADRÃO A ÚLTIMA COLUNA À DIREITA (ID: col_pagina)
-            TableColumn<ClienteRecord, ClienteRecord> colPage = new TableColumn<>("Página");
-            colPage.setId("col_pagina");
-            colPage.setPrefWidth(95);
-            colPage.setCellValueFactory(p -> new SimpleObjectProperty<>(p.getValue()));
-            colPage.setComparator(Comparator.comparing(ClienteRecord::getPaginaAgenda).thenComparingInt(ClienteRecord::getOrdemPagina));
-            colPage.setCellFactory(col -> new TableCell<>() {
-                @Override
-                protected void updateItem(ClienteRecord rec, boolean empty) {
-                    super.updateItem(rec, empty);
-                    if (empty || rec == null) {
-                        setGraphic(null);
-                        return;
-                    }
-                    String pag = rec.getPaginaAgenda();
-                    if (pag == null || pag.isBlank()) {
-                        Label dash = new Label("—");
-                        dash.setStyle("-fx-text-fill: #cbd5e1;");
-                        setAlignment(Pos.CENTER);
-                        setGraphic(dash);
-                        return;
-                    }
-                    Label pill = new Label(pag);
-                    pill.setStyle("-fx-background-color: #f1f5f9; -fx-text-fill: #334155; -fx-font-weight: bold; "
-                            + "-fx-font-size: 11px; -fx-padding: 2 8 2 8; -fx-background-radius: 6;");
-                    if (rec.getOrdemPagina() > 0) {
-                        Tooltip.install(pill, new Tooltip("Página " + pag + " • Linha #" + rec.getOrdemPagina()));
-                    }
-                    setAlignment(Pos.CENTER);
-                    setGraphic(pill);
-                }
-            });
-            columnsById.put(colPage.getId(), colPage);
 
             String savedOrder = clienteService.obterConfiguracao(CONFIG_COLUMN_ORDER, "");
             if (savedOrder != null && !savedOrder.isBlank()) {
@@ -2305,18 +2607,143 @@ public class AgendaAdvApp extends Application {
     }
 
     // =========================================================================
-    // 6. VISÃO 4: AJUSTES INTEGRADOS NO PAINEL
+    // 6. VISÃO 4: AJUSTES INTEGRADOS NO PAINEL (SEGURANÇA, TAGS, COLUNAS, BACKUP)
     // =========================================================================
-    private VBox buildSettingsView() {
+    private ScrollPane buildSettingsView() {
         VBox page = new VBox(18);
-        page.setPadding(new Insets(24, 28, 24, 28));
+        page.setPadding(new Insets(24, 28, 28, 28));
 
         Label lblTitle = new Label("Ajustes do Sistema");
         lblTitle.setStyle("-fx-font-size: 22px; -fx-font-weight: bold; -fx-text-fill: #0f172a;");
 
-        Label lblSub = new Label("Gerencie colunas personalizadas (incluindo Observações), restaure a ordem padrão da tabela ou configure backups");
+        Label lblSub = new Label("Configure segurança do cofre, tempo de sessão, tags, colunas personalizadas, importação e backups");
         lblSub.setStyle("-fx-font-size: 13px; -fx-text-fill: #64748b;");
 
+        // -------- CARD 1: SEGURANÇA, SESSÃO & COFRE --------
+        Label lblSecHeader = new Label("Segurança do Cofre & Sessão");
+        lblSecHeader.setStyle("-fx-font-size: 15px; -fx-font-weight: bold; -fx-text-fill: #0f172a;");
+
+        ComboBox<String> cmbTimeout = new ComboBox<>(FXCollections.observableArrayList(
+                "Desativado — manter logado até fechar o programa",
+                "15 minutos de inatividade",
+                "30 minutos de inatividade",
+                "60 minutos de inatividade"
+        ));
+        int currentTtl = tokenService.getSessionTtlMinutes();
+        if (currentTtl == 15) cmbTimeout.getSelectionModel().select(1);
+        else if (currentTtl == 30) cmbTimeout.getSelectionModel().select(2);
+        else if (currentTtl == 60) cmbTimeout.getSelectionModel().select(3);
+        else cmbTimeout.getSelectionModel().select(0);
+
+        cmbTimeout.setOnAction(e -> {
+            int idx = cmbTimeout.getSelectionModel().getSelectedIndex();
+            int mins = switch (idx) {
+                case 1 -> 15;
+                case 2 -> 30;
+                case 3 -> 60;
+                default -> 0;
+            };
+            tokenService.setSessionTtlMinutes(mins);
+            clienteService.salvarConfiguracao(CONFIG_SESSION_TIMEOUT, String.valueOf(mins));
+            showToast(mins == 0
+                    ? "✓ Bloqueio por inatividade desativado (mantém logado até fechar)."
+                    : "✓ Bloqueio automático ajustado para " + mins + " minutos.");
+        });
+
+        Button btnChangePwd = new Button("Alterar Senha Mestra", UiIcons.lock(14, "#1e293b"));
+        btnChangePwd.setStyle("-fx-cursor: hand; -fx-font-weight: bold;");
+        btnChangePwd.setOnAction(e -> openChangeMasterPasswordModal());
+
+        Button btnNewRecovery = new Button("Gerar Nova Chave de Recuperação", UiIcons.shield(14, "#b45309"));
+        btnNewRecovery.setStyle("-fx-cursor: hand;");
+        btnNewRecovery.setOnAction(e -> openRegenerateRecoveryKeyModal());
+
+        Button btnLoadDemo = new Button("Carregar 12 Clientes Demo (Fictícios)", UiIcons.users(14, "#2563eb"));
+        btnLoadDemo.setStyle("-fx-cursor: hand;");
+        btnLoadDemo.setOnAction(e -> {
+            Alert confirm = new Alert(Alert.AlertType.CONFIRMATION,
+                    "Deseja adicionar 12 clientes fictícios (com credenciais, tags e alertas de exemplo) à sua base atual?",
+                    ButtonType.YES, ButtonType.NO);
+            confirm.initOwner(mainStage);
+            confirm.setTitle("Carregar Dados de Demonstração");
+            if (confirm.showAndWait().orElse(ButtonType.NO) == ButtonType.YES) {
+                int count = clienteService.carregarDadosDemonstracao();
+                reloadAllDataFromEncryptedDb();
+                showToast("✓ " + count + " clientes de demonstração adicionados!");
+            }
+        });
+
+        HBox secActionsRow = new HBox(10, btnChangePwd, btnNewRecovery, btnLoadDemo);
+        secActionsRow.setAlignment(Pos.CENTER_LEFT);
+
+        HBox timeoutRow = new HBox(10, new Label("Bloqueio automático por inatividade:"), cmbTimeout);
+        timeoutRow.setAlignment(Pos.CENTER_LEFT);
+
+        VBox secCard = new VBox(12, lblSecHeader, timeoutRow, secActionsRow);
+        secCard.setPadding(new Insets(18));
+        secCard.setStyle("-fx-background-color: white; -fx-background-radius: 14; -fx-border-color: #e2e8f0; -fx-border-radius: 14;");
+
+        // -------- CARD 2: GERENCIADOR DE TAGS / ETIQUETAS --------
+        Label lblTagsHeader = new Label("Tags / Etiquetas do Escritório");
+        lblTagsHeader.setStyle("-fx-font-size: 15px; -fx-font-weight: bold; -fx-text-fill: #0f172a;");
+
+        FlowPane settingsTagsFlow = new FlowPane(8, 8);
+        Runnable[] refreshSettingsTags = new Runnable[1];
+        refreshSettingsTags[0] = () -> {
+            settingsTagsFlow.getChildren().clear();
+            for (TagCliente t : clienteService.listarTags()) {
+                Circle dot = new Circle(5, Color.web(t.getCorHex()));
+                Label lbl = new Label(t.getNome());
+                lbl.setStyle("-fx-font-size: 12px; -fx-font-weight: bold; -fx-text-fill: " + t.getCorHex() + ";");
+                Button btnDelTag = new Button("×");
+                btnDelTag.setStyle("-fx-background-color: transparent; -fx-text-fill: #64748b; -fx-font-weight: bold; -fx-padding: 0 2 0 4; -fx-cursor: hand;");
+                btnDelTag.setTooltip(new Tooltip("Excluir tag '" + t.getNome() + "'"));
+                btnDelTag.setOnAction(ev -> {
+                    clienteService.excluirTag(t.getId());
+                    reloadAllDataFromEncryptedDb();
+                    refreshSettingsTags[0].run();
+                    showToast("Tag removida: " + t.getNome());
+                });
+                HBox chip = new HBox(5, dot, lbl, btnDelTag);
+                chip.setAlignment(Pos.CENTER_LEFT);
+                chip.setPadding(new Insets(4, 10, 4, 10));
+                chip.setStyle("-fx-background-color: " + t.getCorHex() + "18; -fx-border-color: " + t.getCorHex()
+                        + "55; -fx-border-radius: 14; -fx-background-radius: 14;");
+                settingsTagsFlow.getChildren().add(chip);
+            }
+        };
+
+        TextField txtNewTagName = new TextField();
+        txtNewTagName.setPromptText("Nova tag (ex: Família, Tributário, VIP)...");
+        txtNewTagName.setPrefWidth(250);
+
+        ComboBox<String> cmbTagColor = new ComboBox<>(FXCollections.observableArrayList(
+                "#2563eb (Azul)", "#059669 (Verde)", "#7c3aed (Roxo)",
+                "#dc2626 (Vermelho)", "#d97706 (Âmbar)", "#0891b2 (Ciano)", "#db2777 (Rosa)"
+        ));
+        cmbTagColor.getSelectionModel().selectFirst();
+
+        Button btnAddTag = new Button("Criar Tag", UiIcons.plus(14, "#ffffff"));
+        btnAddTag.setStyle("-fx-background-color: #2563eb; -fx-text-fill: white; -fx-font-weight: bold; -fx-cursor: hand;");
+        btnAddTag.setOnAction(e -> {
+            String tn = txtNewTagName.getText() != null ? txtNewTagName.getText().trim() : "";
+            if (tn.isEmpty()) return;
+            String hex = cmbTagColor.getValue().split(" ")[0];
+            clienteService.obterOuCriarTag(tn, hex);
+            txtNewTagName.clear();
+            reloadAllDataFromEncryptedDb();
+            refreshSettingsTags[0].run();
+            showToast("✓ Tag criada: " + tn);
+        });
+
+        HBox addTagRow = new HBox(10, txtNewTagName, cmbTagColor, btnAddTag);
+        addTagRow.setAlignment(Pos.CENTER_LEFT);
+
+        VBox tagsCard = new VBox(12, lblTagsHeader, settingsTagsFlow, addTagRow);
+        tagsCard.setPadding(new Insets(18));
+        tagsCard.setStyle("-fx-background-color: white; -fx-background-radius: 14; -fx-border-color: #e2e8f0; -fx-border-radius: 14;");
+
+        // -------- CARD 3: COLUNAS PERSONALIZADAS --------
         Label lblColHeader = new Label("Colunas Personalizadas (Campos Extras)");
         lblColHeader.setStyle("-fx-font-size: 15px; -fx-font-weight: bold; -fx-text-fill: #0f172a;");
 
@@ -2328,7 +2755,7 @@ public class AgendaAdvApp extends Application {
         btnResetColOrder.setOnAction(e -> {
             clienteService.salvarConfiguracao(CONFIG_COLUMN_ORDER, "");
             rebuildTableColumns();
-            showToast("✓ Posição padrão das colunas restaurada (Página à direita).");
+            showToast("✓ Posição padrão das colunas restaurada.");
         });
 
         HBox colHeaderBar = new HBox(10, lblColHeader, colHeaderSpacer, btnResetColOrder);
@@ -2437,22 +2864,20 @@ public class AgendaAdvApp extends Application {
         colCard.setPadding(new Insets(18));
         colCard.setStyle("-fx-background-color: white; -fx-background-radius: 14; -fx-border-color: #e2e8f0; -fx-border-radius: 14;");
 
-        Label lblBkpHeader = new Label("Banco de Dados Ativo, Backup Automático & Impressão");
+        Label lblBkpHeader = new Label("Banco de Dados, Backup Automático, Planilhas & Impressão");
         lblBkpHeader.setStyle("-fx-font-size: 15px; -fx-font-weight: bold; -fx-text-fill: #0f172a;");
 
-        String migrationNote = DatabaseManager.getLastMigrationSummary();
-        Label lblDbActivePath = new Label("Banco de dados em uso: " + dbManager.getDbPath()
-                + (migrationNote != null && !migrationNote.isBlank() ? "\n✓ " + migrationNote : ""));
+        Label lblDbActivePath = new Label("Banco de dados em uso: " + dbManager.getDbPath());
         lblDbActivePath.setWrapText(true);
         lblDbActivePath.setStyle("-fx-text-fill: #1e40af; -fx-font-size: 12px; -fx-font-weight: bold;");
 
-        Label lblBkpInfo = new Label("O sistema gera automaticamente um backup criptografado em '"
-                + backupService.getBackupDir() + "' sempre que é fechado.");
+        Label lblBkpInfo = new Label("Backup criptografado automático em '"
+                + backupService.getBackupDir() + "' ao fechar o sistema.");
         lblBkpInfo.setStyle("-fx-text-fill: #15803d; -fx-font-size: 12px; -fx-font-weight: bold;");
 
         TextField txtMirror = new TextField(backupService.getMirrorBackupFolder());
         txtMirror.setPromptText("Pasta espelho opcional (Pendrive / OneDrive / Google Drive)...");
-        txtMirror.setPrefWidth(320);
+        txtMirror.setPrefWidth(300);
 
         Button btnPickDir = new Button("Pasta...", UiIcons.database(14, "#334155"));
         btnPickDir.setOnAction(e -> {
@@ -2478,9 +2903,13 @@ public class AgendaAdvApp extends Application {
             }
         });
 
-        Button btnImportDb = new Button("Importar / Restaurar Banco (.db)", UiIcons.database(14, "#1e40af"));
+        Button btnImportSpreadsheetSettings = new Button("Importar Excel / CSV", UiIcons.downloadExcel(14, "#2563eb"));
+        btnImportSpreadsheetSettings.setStyle("-fx-cursor: hand; -fx-font-weight: bold;");
+        btnImportSpreadsheetSettings.setOnAction(e -> openGenericImportModal());
+
+        Button btnImportDb = new Button("Restaurar Banco (.db)", UiIcons.database(14, "#1e40af"));
         btnImportDb.setStyle("-fx-cursor: hand; -fx-font-weight: bold;");
-        btnImportDb.setTooltip(new Tooltip("Selecionar um arquivo agenda_adv.db existente ou backup para usar no sistema"));
+        btnImportDb.setTooltip(new Tooltip("Selecionar um backup agenda_adv.db compatível com este cofre"));
         btnImportDb.setOnAction(e -> {
             FileChooser fc = new FileChooser();
             fc.setTitle("Selecionar Banco de Dados Criptografado do AgendaAdv (.db)");
@@ -2492,44 +2921,46 @@ public class AgendaAdvApp extends Application {
             if (chosen != null) {
                 try {
                     DatabaseManager.DbInspection info = DatabaseManager.inspectDatabase(
-                            chosen.toPath(), br.adv.agenda.security.AppSecretsConfig.getDbMasterPassword());
+                            chosen.toPath(), dbManager.getDbMasterPassword());
                     if (!info.validEncryptedDb()) {
                         showDetailedExceptionAlert("ERR-DB-IMPORT-INVALID-06", "Banco de Dados Inválido",
                                 new IllegalArgumentException("[ERR-DB-IMPORT-INVALID-06] O arquivo selecionado ('"
-                                        + chosen.getName() + "') não é um banco criptografado SQLCipher válido do AgendaAdv."));
+                                        + chosen.getName() + "') não é um banco criptografado SQLCipher compatível com este cofre."));
                         return;
                     }
                     Alert confirm = new Alert(Alert.AlertType.CONFIRMATION,
                             "Arquivo validado com sucesso!\n\n"
                                     + "• Total de clientes: " + info.totalClientes() + "\n"
-                                    + "• Clientes revisados (Azul): " + info.blueCount() + "\n"
-                                    + "• Alertas registrados: " + info.avisosCount() + "\n"
-                                    + "• Histórico de edições: " + info.histEdicoesCount() + "\n\n"
-                                    + "Um backup automático do banco atual será salvo antes da importação.\n"
+                                    + "• Credenciais no cofre: " + info.credenciaisCount() + "\n"
+                                    + "• Tags cadastradas: " + info.tagsCount() + "\n"
+                                    + "• Alertas registrados: " + info.avisosCount() + "\n\n"
+                                    + "Um backup automático do banco atual será salvo antes da restauração.\n"
                                     + "Deseja carregar este banco de dados agora?",
                             ButtonType.YES, ButtonType.NO);
                     confirm.initOwner(mainStage);
-                    confirm.setTitle("Confirmar Importação de Banco de Dados");
+                    confirm.setTitle("Confirmar Restauração de Banco de Dados");
                     if (confirm.showAndWait().orElse(ButtonType.NO) == ButtonType.YES) {
                         dbManager.importExternalDatabase(chosen.toPath(), backupService.getBackupDir());
                         reloadAllDataFromEncryptedDb();
                         lblDbActivePath.setText("Banco de dados em uso: " + dbManager.getDbPath()
-                                + " (Importado de " + chosen.getName() + ")");
-                        showToast("✓ Banco de dados importado com sucesso (" + info.totalClientes() + " clientes)!");
+                                + " (Restaurado de " + chosen.getName() + ")");
+                        showToast("✓ Banco de dados restaurado (" + info.totalClientes() + " clientes)!");
                     }
                 } catch (Exception ex) {
-                    showDetailedExceptionAlert("ERR-DB-IMPORT-COPY-07", "Erro ao Importar Banco de Dados", ex);
+                    showDetailedExceptionAlert("ERR-DB-IMPORT-COPY-07", "Erro ao Restaurar Banco de Dados", ex);
                 }
             }
         });
 
         TextField txtHeaderPrint = new TextField(
-                clienteService.obterConfiguracao("office_header_name", "ESCRITÓRIO DE ADVOCACIA — FICHA DO CLIENTE"));
+                clienteService.obterConfiguracao("office_header_name",
+                        vaultConfigService.getOfficeName().toUpperCase() + " — FICHA DO CLIENTE"));
         txtHeaderPrint.setPrefWidth(360);
 
         Button btnSaveHeader = new Button("Salvar Cabeçalho", UiIcons.check(15, "#334155"));
         btnSaveHeader.setOnAction(e -> {
-            clienteService.salvarConfiguracao("office_header_name", txtHeaderPrint.getText().trim());
+            String hVal = txtHeaderPrint.getText().trim();
+            clienteService.salvarConfiguracao("office_header_name", hVal);
             showToast("✓ Cabeçalho de impressão salvo!");
         });
 
@@ -2537,7 +2968,7 @@ public class AgendaAdvApp extends Application {
                 lblBkpHeader,
                 lblDbActivePath,
                 lblBkpInfo,
-                new HBox(10, new Label("Pasta Espelho:"), txtMirror, btnPickDir, btnBackupNow, btnImportDb),
+                new HBox(8, new Label("Pasta Espelho:"), txtMirror, btnPickDir, btnBackupNow, btnImportSpreadsheetSettings, btnImportDb),
                 new Separator(),
                 new HBox(10, new Label("Título na Ficha Impressa:"), txtHeaderPrint, btnSaveHeader)
         );
@@ -2622,14 +3053,232 @@ public class AgendaAdvApp extends Application {
         updCard.setPadding(new Insets(18));
         updCard.setStyle("-fx-background-color: white; -fx-background-radius: 14; -fx-border-color: #e2e8f0; -fx-border-radius: 14;");
 
-        page.visibleProperty().addListener((obs, oldV, newV) -> {
-            if (newV && tokenService.isSessionActive()) {
+        page.getChildren().addAll(new VBox(2, lblTitle, lblSub), secCard, tagsCard, colCard, bkpCard, updCard);
+
+        ScrollPane scrollSettings = new ScrollPane(page);
+        scrollSettings.setFitToWidth(true);
+        scrollSettings.setStyle("-fx-background-color: #f8fafc; -fx-background: #f8fafc;");
+        scrollSettings.visibleProperty().addListener((obs, oldV, newV) -> {
+            if (newV && tokenService != null && tokenService.isSessionActive()) {
                 obsCols.setAll(clienteService.listarColunasDinamicas());
+                refreshSettingsTags[0].run();
+            }
+        });
+        return scrollSettings;
+    }
+
+    private void openChangeMasterPasswordModal() {
+        Stage dlg = new Stage();
+        SoundAndIconHelper.applyAppIcon(dlg);
+        dlg.initOwner(mainStage);
+        dlg.initModality(Modality.WINDOW_MODAL);
+        dlg.setTitle("Alterar Senha Mestra do Cofre");
+
+        PasswordField pwdCurr = new PasswordField();
+        pwdCurr.setPromptText("Senha mestra atual...");
+        PasswordField pwdNew = new PasswordField();
+        pwdNew.setPromptText("Nova senha mestra (mín. 4 caracteres)...");
+        PasswordField pwdConf = new PasswordField();
+        pwdConf.setPromptText("Confirmar nova senha mestra...");
+
+        Label lblErr = new Label();
+        lblErr.setStyle("-fx-text-fill: #dc2626; -fx-font-weight: bold; -fx-font-size: 12px;");
+
+        Button btnCancel = new Button("Cancelar");
+        btnCancel.setOnAction(e -> dlg.close());
+
+        Button btnOk = new Button("Alterar Senha", UiIcons.check(15, "#ffffff"));
+        btnOk.setStyle("-fx-background-color: #2563eb; -fx-text-fill: white; -fx-font-weight: bold; -fx-cursor: hand;");
+        btnOk.setOnAction(e -> {
+            String p1 = pwdNew.getText() != null ? pwdNew.getText().trim() : "";
+            String p2 = pwdConf.getText() != null ? pwdConf.getText().trim() : "";
+            if (p1.length() < 4) {
+                lblErr.setText("A nova senha deve ter pelo menos 4 caracteres.");
+                return;
+            }
+            if (!p1.equals(p2)) {
+                lblErr.setText("As novas senhas não coincidem.");
+                return;
+            }
+            try {
+                vaultConfigService.changeMasterPassword(pwdCurr.getText(), p1);
+                dlg.close();
+                showToast("✓ Senha mestra alterada instantaneamente (DEK re-envelopada)!");
+            } catch (Exception ex) {
+                lblErr.setText(ex.getMessage());
             }
         });
 
-        page.getChildren().addAll(new VBox(2, lblTitle, lblSub), colCard, bkpCard, updCard);
-        return page;
+        VBox box = new VBox(10,
+                new Label("Senha Mestra Atual:"), pwdCurr,
+                new Label("Nova Senha Mestra:"), pwdNew, pwdConf,
+                lblErr,
+                new HBox(10, new Region() {{ HBox.setHgrow(this, Priority.ALWAYS); }}, btnCancel, btnOk)
+        );
+        box.setPadding(new Insets(20));
+        dlg.setScene(new Scene(box, 420, 275));
+        dlg.show();
+    }
+
+    private void openRegenerateRecoveryKeyModal() {
+        Stage dlg = new Stage();
+        SoundAndIconHelper.applyAppIcon(dlg);
+        dlg.initOwner(mainStage);
+        dlg.initModality(Modality.WINDOW_MODAL);
+        dlg.setTitle("Gerar Nova Chave de Recuperação");
+
+        PasswordField pwdCurr = new PasswordField();
+        pwdCurr.setPromptText("Confirme sua senha mestra atual...");
+
+        TextField txtOut = new TextField();
+        txtOut.setEditable(false);
+        txtOut.setVisible(false);
+        txtOut.setManaged(false);
+        txtOut.setStyle("-fx-font-family: 'Consolas', monospace; -fx-font-size: 14px; -fx-font-weight: bold; "
+                + "-fx-alignment: center; -fx-background-color: #fffbeb; -fx-border-color: #f59e0b;");
+
+        Label lblErr = new Label();
+        lblErr.setStyle("-fx-text-fill: #dc2626; -fx-font-size: 12px; -fx-font-weight: bold;");
+
+        Button btnGen = new Button("Gerar Nova Chave", UiIcons.shield(14, "#ffffff"));
+        btnGen.setStyle("-fx-background-color: #d97706; -fx-text-fill: white; -fx-font-weight: bold; -fx-cursor: hand;");
+        btnGen.setOnAction(e -> {
+            try {
+                String recKey = vaultConfigService.regenerateRecoveryKey(pwdCurr.getText());
+                txtOut.setText(recKey);
+                txtOut.setVisible(true);
+                txtOut.setManaged(true);
+                lblErr.setText("✓ Nova chave gerada! A chave anterior foi invalidada. Copie e guarde em local seguro.");
+                lblErr.setStyle("-fx-text-fill: #15803d; -fx-font-size: 12px; -fx-font-weight: bold;");
+                copyToClipboardAndToast(recKey, "✓ Nova Chave de Recuperação copiada!");
+            } catch (Exception ex) {
+                lblErr.setText(ex.getMessage());
+                lblErr.setStyle("-fx-text-fill: #dc2626; -fx-font-size: 12px; -fx-font-weight: bold;");
+            }
+        });
+
+        VBox box = new VBox(12,
+                new Label("Confirme sua senha mestra para gerar uma nova Chave de Recuperação:"),
+                pwdCurr, btnGen, txtOut, lblErr
+        );
+        box.setPadding(new Insets(20));
+        dlg.setScene(new Scene(box, 470, 240));
+        dlg.show();
+    }
+
+    // =========================================================================
+    // IMPORTADOR GENÉRICO DE EXCEL (.xlsx) E CSV (.csv) COM MAPEAMENTO DE COLUNAS
+    // =========================================================================
+    private void openGenericImportModal() {
+        FileChooser fc = new FileChooser();
+        fc.setTitle("Selecionar Planilha Excel (.xlsx) ou CSV (.csv) para Importar");
+        fc.getExtensionFilters().addAll(
+                new FileChooser.ExtensionFilter("Planilhas (*.xlsx, *.csv)", "*.xlsx", "*.csv"),
+                new FileChooser.ExtensionFilter("Excel (*.xlsx)", "*.xlsx"),
+                new FileChooser.ExtensionFilter("CSV (*.csv)", "*.csv")
+        );
+        File file = fc.showOpenDialog(mainStage);
+        if (file == null) return;
+
+        ExcelService.SpreadsheetPreview preview;
+        try {
+            preview = excelService.inspectSpreadsheet(file);
+        } catch (Exception ex) {
+            showDetailedExceptionAlert("ERR-EXCEL-INSPECT-04", "Erro ao Ler Planilha", ex);
+            return;
+        }
+
+        if (preview.headers().isEmpty() || preview.totalDataRows() == 0) {
+            showAlert(Alert.AlertType.WARNING, "Planilha Vazia",
+                    "Nenhuma linha de dados foi encontrada em '" + file.getName() + "'.");
+            return;
+        }
+
+        Stage dlg = new Stage();
+        SoundAndIconHelper.applyAppIcon(dlg);
+        dlg.initOwner(mainStage);
+        dlg.initModality(Modality.WINDOW_MODAL);
+        dlg.setTitle("Importar Planilha — " + file.getName());
+
+        Label lblInfo = new Label("Arquivo: " + file.getName() + " (" + preview.formatDescription() + ")  •  "
+                + preview.totalDataRows() + " linhas detectadas  •  " + preview.headers().size() + " colunas");
+        lblInfo.setStyle("-fx-font-weight: bold; -fx-font-size: 13px; -fx-text-fill: #1e40af;");
+
+        Label lblHint = new Label("Escolha abaixo o destino de cada coluna da sua planilha (sugestões preenchidas automaticamente):");
+        lblHint.setStyle("-fx-font-size: 12px; -fx-text-fill: #475569;");
+
+        List<ExcelService.ColumnTarget> suggested = excelService.autoSuggestMappings(preview.headers());
+        List<ComboBox<ExcelService.ColumnTarget>> combos = new ArrayList<>();
+
+        GridPane mapGrid = new GridPane();
+        mapGrid.setHgap(12);
+        mapGrid.setVgap(8);
+        mapGrid.setPadding(new Insets(10));
+
+        Label h1 = new Label("Coluna na Planilha"); h1.setStyle("-fx-font-weight: bold; -fx-text-fill: #334155;");
+        Label h2 = new Label("Exemplo (1ª linha)"); h2.setStyle("-fx-font-weight: bold; -fx-text-fill: #334155;");
+        Label h3 = new Label("Importar como..."); h3.setStyle("-fx-font-weight: bold; -fx-text-fill: #334155;");
+        mapGrid.add(h1, 0, 0);
+        mapGrid.add(h2, 1, 0);
+        mapGrid.add(h3, 2, 0);
+
+        List<String> firstRow = preview.previewRows().isEmpty() ? Collections.emptyList() : preview.previewRows().get(0);
+        for (int i = 0; i < preview.headers().size(); i++) {
+            Label lblCol = new Label(preview.headers().get(i));
+            lblCol.setStyle("-fx-font-weight: bold; -fx-text-fill: #0f172a;");
+            lblCol.setPrefWidth(180);
+
+            String sample = i < firstRow.size() ? firstRow.get(i) : "";
+            if (sample.length() > 36) sample = sample.substring(0, 33) + "...";
+            Label lblSample = new Label(sample.isBlank() ? "—" : sample);
+            lblSample.setStyle("-fx-text-fill: #64748b; -fx-font-size: 12px;");
+            lblSample.setPrefWidth(210);
+
+            ComboBox<ExcelService.ColumnTarget> cmb = new ComboBox<>(
+                    FXCollections.observableArrayList(ExcelService.ColumnTarget.values()));
+            cmb.setValue(i < suggested.size() ? suggested.get(i) : ExcelService.ColumnTarget.NOVA_COLUNA);
+            cmb.setPrefWidth(260);
+            combos.add(cmb);
+
+            mapGrid.add(lblCol, 0, i + 1);
+            mapGrid.add(lblSample, 1, i + 1);
+            mapGrid.add(cmb, 2, i + 1);
+        }
+
+        ScrollPane spMap = new ScrollPane(mapGrid);
+        spMap.setFitToWidth(true);
+        spMap.setPrefHeight(340);
+
+        Button btnCancel = new Button("Cancelar");
+        btnCancel.setOnAction(e -> dlg.close());
+
+        Button btnImport = new Button("Importar " + preview.totalDataRows() + " Registros", UiIcons.check(15, "#ffffff"));
+        btnImport.setStyle("-fx-background-color: #16a34a; -fx-text-fill: white; -fx-font-weight: bold; -fx-padding: 8 18 8 18; -fx-cursor: hand;");
+        btnImport.setOnAction(e -> {
+            List<ExcelService.ColumnTarget> chosenMappings = combos.stream().map(ComboBox::getValue).toList();
+            if (!chosenMappings.contains(ExcelService.ColumnTarget.NOME) && !chosenMappings.contains(ExcelService.ColumnTarget.CPF)) {
+                showAlert(Alert.AlertType.WARNING, "Mapeamento Incompleto",
+                        "Mapeie pelo menos uma coluna como 'Nome do Cliente' ou 'CPF' antes de importar.");
+                return;
+            }
+            try {
+                ExcelService.ImportResult res = excelService.parseMappedSpreadsheet(file, chosenMappings, clienteService);
+                int savedCount = clienteService.importarClientesEmLote(res.clientes());
+                reloadAllDataFromEncryptedDb();
+                dlg.close();
+                showToast("✓ Importação concluída: " + savedCount + " clientes adicionados!");
+            } catch (Exception ex) {
+                showDetailedExceptionAlert("ERR-EXCEL-IMPORT-05", "Erro ao Importar Planilha", ex);
+            }
+        });
+
+        HBox footer = new HBox(10, new Region() {{ HBox.setHgrow(this, Priority.ALWAYS); }}, btnCancel, btnImport);
+        footer.setAlignment(Pos.CENTER_RIGHT);
+
+        VBox root = new VBox(12, lblInfo, lblHint, spMap, footer);
+        root.setPadding(new Insets(20));
+        dlg.setScene(new Scene(root, 730, 500));
+        dlg.show();
     }
 
     private void promptDownloadUpdateModal(UpdateService.ReleaseInfo info, ProgressBar progressBar, Label lblStatus) {
@@ -2688,6 +3337,7 @@ public class AgendaAdvApp extends Application {
     // =========================================================================
     private void reloadAllDataFromEncryptedDb() {
         this.dynamicColumns = clienteService.listarColunasDinamicas();
+        this.availableTags = clienteService.listarTags();
         List<ClienteRecord> loaded = clienteService.listarTodos();
         this.masterList.setAll(loaded);
 
@@ -2705,7 +3355,7 @@ public class AgendaAdvApp extends Application {
         });
 
         reloadAvisosData();
-        updatePageFilterOptions();
+        updateTagFilterOptions();
         updateDynamicColumnFilterOptions();
         rebuildTableColumns();
         applyFilters();
@@ -2735,26 +3385,18 @@ public class AgendaAdvApp extends Application {
         refreshNotificationsViewData();
     }
 
-    private void updatePageFilterOptions() {
-        String currentSelected = cmbFilterPage.getValue();
-        String monthSel = cmbFilterMonth.getValue();
-
-        Set<String> pages = new LinkedHashSet<>();
-        for (ClienteRecord r : masterList) {
-            if (monthSel != null && monthSel.contains("(fev)") && !"fev".equalsIgnoreCase(r.getMesAgenda())) continue;
-            if (monthSel != null && monthSel.contains("(mar)") && !"mar".equalsIgnoreCase(r.getMesAgenda())) continue;
-            if (!r.getPaginaAgenda().isBlank()) pages.add(r.getPaginaAgenda());
-        }
-
+    private void updateTagFilterOptions() {
+        String currentSelected = cmbFilterTag.getValue();
         List<String> items = new ArrayList<>();
-        items.add("Página: Todas (" + pages.size() + ")");
-        items.addAll(pages);
-
-        cmbFilterPage.setItems(FXCollections.observableArrayList(items));
+        items.add("Tag: Todas (" + availableTags.size() + ")");
+        for (TagCliente t : availableTags) {
+            items.add(t.getNome());
+        }
+        cmbFilterTag.setItems(FXCollections.observableArrayList(items));
         if (currentSelected != null && items.contains(currentSelected)) {
-            cmbFilterPage.setValue(currentSelected);
+            cmbFilterTag.setValue(currentSelected);
         } else {
-            cmbFilterPage.getSelectionModel().selectFirst();
+            cmbFilterTag.getSelectionModel().selectFirst();
         }
     }
 
@@ -2771,9 +3413,8 @@ public class AgendaAdvApp extends Application {
     private void resetAllFilters() {
         txtSearch.clear();
         chkSearchExtras.setSelected(false);
-        cmbFilterStamp.getSelectionModel().selectFirst();
-        cmbFilterMonth.getSelectionModel().selectFirst();
-        cmbFilterPage.getSelectionModel().selectFirst();
+        cmbFilterStatus.getSelectionModel().selectFirst();
+        cmbFilterTag.getSelectionModel().selectFirst();
         cmbFilterVisit.getSelectionModel().selectFirst();
         cmbFilterSituation.getSelectionModel().selectFirst();
         cmbFilterDynamicCol.getSelectionModel().selectFirst();
@@ -2788,9 +3429,8 @@ public class AgendaAdvApp extends Application {
         String[] queryTokens = normQuery.isEmpty() ? new String[0] : normQuery.split("\\s+");
         boolean searchExtras = chkSearchExtras.isSelected();
 
-        int stampIdx = cmbFilterStamp.getSelectionModel().getSelectedIndex();
-        int monthIdx = cmbFilterMonth.getSelectionModel().getSelectedIndex();
-        String pageSel = cmbFilterPage.getValue();
+        int statusIdx = cmbFilterStatus.getSelectionModel().getSelectedIndex();
+        String tagSel = cmbFilterTag.getValue();
         int visitIdx = cmbFilterVisit.getSelectionModel().getSelectedIndex();
         int sitIdx = cmbFilterSituation.getSelectionModel().getSelectedIndex();
 
@@ -2810,14 +3450,13 @@ public class AgendaAdvApp extends Application {
         allMatchedList.clear();
 
         for (ClienteRecord rec : masterList) {
-            if (stampIdx == 1 && rec.isEditadoAzul()) continue;
-            if (stampIdx == 2 && !rec.isEditadoAzul()) continue;
+            if (statusIdx == 1 && !rec.isAtivo()) continue;
+            if (statusIdx == 2 && !rec.isPendente()) continue;
+            if (statusIdx == 3 && !rec.isArquivado()) continue;
 
-            if (monthIdx == 1 && !"fev".equalsIgnoreCase(rec.getMesAgenda())) continue;
-            if (monthIdx == 2 && !"mar".equalsIgnoreCase(rec.getMesAgenda())) continue;
-
-            if (pageSel != null && !pageSel.startsWith("Página: Todas")) {
-                if (!pageSel.equalsIgnoreCase(rec.getPaginaAgenda())) continue;
+            if (tagSel != null && !tagSel.startsWith("Tag: Todas")) {
+                boolean hasTag = rec.getTags().stream().anyMatch(t -> t.getNome().equalsIgnoreCase(tagSel));
+                if (!hasTag) continue;
             }
 
             if (visitIdx > 0) {
@@ -2828,8 +3467,8 @@ public class AgendaAdvApp extends Application {
                 if (visitIdx == 4 && uv != null) continue;
             }
 
-            if (sitIdx == 1 && rec.isSemSenhaGov()) continue;
-            if (sitIdx == 2 && !rec.isSemSenhaGov()) continue;
+            if (sitIdx == 1 && rec.getCredenciais().isEmpty()) continue;
+            if (sitIdx == 2 && !rec.getCredenciais().isEmpty()) continue;
             if (sitIdx == 3 && pendingAvisosCountByCliente.getOrDefault(rec.getId(), 0) == 0) continue;
             if (sitIdx == 4 && !recurringCpfHmacs.contains(rec.getCpfHmacIndex())) continue;
 
@@ -2847,13 +3486,21 @@ public class AgendaAdvApp extends Application {
                     matched = true;
                 }
                 if (!matched && queryTokens.length > 0) {
-                    String targetText = rec.getNomeNormalizado() + " " + rec.getPaginaAgenda().toLowerCase();
-                    if (searchExtras) {
-                        targetText += " " + TextNormalizer.normalize(rec.getSenhaGov());
-                        for (String customVal : rec.getCustomFields().values()) {
-                            targetText += " " + TextNormalizer.normalize(customVal);
+                    StringBuilder targetSb = new StringBuilder(rec.getNomeNormalizado())
+                            .append(" ").append(TextNormalizer.normalize(rec.getTagsResumo()));
+                    for (CredencialCliente c : rec.getCredenciais()) {
+                        targetSb.append(" ").append(TextNormalizer.normalize(c.getServico()));
+                        if (searchExtras) {
+                            targetSb.append(" ").append(TextNormalizer.normalize(c.getUsuarioLogin()))
+                                    .append(" ").append(TextNormalizer.normalize(c.getSenha()));
                         }
                     }
+                    if (searchExtras) {
+                        for (String customVal : rec.getCustomFields().values()) {
+                            targetSb.append(" ").append(TextNormalizer.normalize(customVal));
+                        }
+                    }
+                    String targetText = targetSb.toString();
                     boolean allFound = true;
                     for (String token : queryTokens) {
                         if (!targetText.contains(token)) {
@@ -2890,7 +3537,7 @@ public class AgendaAdvApp extends Application {
     }
 
     // =========================================================================
-    // MODAL DE EDIÇÃO / CONFERÊNCIA FÍSICA + ABA DE HISTÓRICO DE ALERTAS DO CLIENTE
+    // MODAL DE CADASTRO / EDIÇÃO COM TAGS E COFRE DE MÚLTIPLAS CREDENCIAIS (1:N)
     // =========================================================================
     private void openEditClientModal(ClienteRecord record, boolean isNew) {
         Stage dialog = new Stage();
@@ -2902,39 +3549,25 @@ public class AgendaAdvApp extends Application {
         TabPane tabPane = new TabPane();
         tabPane.setTabClosingPolicy(TabPane.TabClosingPolicy.UNAVAILABLE);
 
+        // ---- ABA 1: DADOS, STATUS, TAGS & COLUNAS EXTRAS ----
         VBox formBox = new VBox(14);
         formBox.setPadding(new Insets(20));
-
-        if (!isNew) {
-            HBox banner = new HBox(10);
-            banner.setAlignment(Pos.CENTER_LEFT);
-            banner.setPadding(new Insets(10, 14, 10, 14));
-            if (record.isEditadoAzul()) {
-                banner.setStyle("-fx-background-color: #dbeafe; -fx-border-color: #93c5fd; -fx-border-radius: 8; -fx-background-radius: 8;");
-                Label lbl = new Label("🔵 AZUL (Revisado em " + record.getEditadoEmFormatado() + ")\n"
-                        + "Original: " + record.getNomeOriginal() + " • " + record.getCpfOriginal() + " • " + record.getSenhaGovOriginal());
-                lbl.setStyle("-fx-text-fill: #1e3a8a; -fx-font-size: 12px; -fx-font-weight: bold;");
-                banner.getChildren().add(lbl);
-            } else {
-                banner.setStyle("-fx-background-color: #fef3c7; -fx-border-color: #fcd34d; -fx-border-radius: 8; -fx-background-radius: 8;");
-                Label lbl = new Label("🟠 LARANJA (Leitura original não editada)\n"
-                        + "Agenda física: Página '" + record.getPaginaAgenda() + "' (Linha #" + record.getOrdemPagina() + "). Ao salvar, o carimbo ficará AZUL.");
-                lbl.setStyle("-fx-text-fill: #92400e; -fx-font-size: 12px; -fx-font-weight: bold;");
-                banner.getChildren().add(lbl);
-            }
-            formBox.getChildren().add(banner);
-        }
 
         GridPane grid = new GridPane();
         grid.setHgap(14);
         grid.setVgap(12);
 
         TextField txtNome = new TextField(record.getNome());
-        txtNome.setPrefWidth(380);
+        txtNome.setPrefWidth(400);
 
         TextField txtCpf = new TextField(record.getCpfFormatado());
         Label lblCpfStatus = new Label();
         Runnable updateCpfCheck = () -> {
+            if (txtCpf.getText() == null || txtCpf.getText().isBlank()) {
+                lblCpfStatus.setText("Opcional (pode preencher depois)");
+                lblCpfStatus.setStyle("-fx-text-fill: #64748b; -fx-font-size: 11px;");
+                return;
+            }
             boolean ok = CpfValidator.isValid(txtCpf.getText());
             lblCpfStatus.setText(ok ? "✓ CPF válido (Mod-11)" : "⚠ Dígito verificador do CPF não confere");
             lblCpfStatus.setStyle(ok
@@ -2944,10 +3577,50 @@ public class AgendaAdvApp extends Application {
         txtCpf.textProperty().addListener((obs, o, n) -> updateCpfCheck.run());
         updateCpfCheck.run();
 
-        TextField txtSenha = new TextField(record.getSenhaGov());
-        txtSenha.setStyle("-fx-font-family: 'Consolas', monospace; -fx-font-weight: bold;");
+        ComboBox<String> cmbStatus = new ComboBox<>(FXCollections.observableArrayList(
+                "Ativo", "Pendente", "Arquivado"
+        ));
+        cmbStatus.setValue(record.getStatusLabel());
 
-        TextField txtPagina = new TextField(isNew ? "" : record.getPaginaAgenda());
+        // Seletor de Tags com opção de criar nova tag inline
+        FlowPane tagsPicker = new FlowPane(8, 8);
+        Map<TagCliente, CheckBox> tagCheckboxes = new LinkedHashMap<>();
+        List<TagCliente> currentAllTags = new ArrayList<>(clienteService.listarTags());
+
+        Runnable rebuildTagsPicker = () -> {
+            tagsPicker.getChildren().clear();
+            for (TagCliente t : currentAllTags) {
+                CheckBox cb = tagCheckboxes.computeIfAbsent(t, tag -> {
+                    CheckBox c = new CheckBox(tag.getNome());
+                    c.setSelected(record.hasTagId(tag.getId()));
+                    c.setStyle("-fx-font-size: 12px; -fx-font-weight: bold; -fx-text-fill: " + tag.getCorHex() + ";");
+                    return c;
+                });
+                tagsPicker.getChildren().add(cb);
+            }
+        };
+        rebuildTagsPicker.run();
+
+        TextField txtQuickTag = new TextField();
+        txtQuickTag.setPromptText("Nova tag rápida...");
+        txtQuickTag.setPrefWidth(170);
+        Button btnQuickTag = new Button("+ Tag");
+        btnQuickTag.setStyle("-fx-cursor: hand; -fx-font-size: 11px;");
+        btnQuickTag.setOnAction(e -> {
+            String tn = txtQuickTag.getText() != null ? txtQuickTag.getText().trim() : "";
+            if (tn.isEmpty()) return;
+            TagCliente createdTag = clienteService.obterOuCriarTag(tn, "#2563eb");
+            if (!currentAllTags.contains(createdTag)) {
+                currentAllTags.add(createdTag);
+            }
+            CheckBox cb = new CheckBox(createdTag.getNome());
+            cb.setSelected(true);
+            cb.setStyle("-fx-font-size: 12px; -fx-font-weight: bold; -fx-text-fill: " + createdTag.getCorHex() + ";");
+            tagCheckboxes.put(createdTag, cb);
+            txtQuickTag.clear();
+            rebuildTagsPicker.run();
+        });
+        VBox tagsBox = new VBox(8, tagsPicker, new HBox(6, txtQuickTag, btnQuickTag));
 
         int r = 0;
         grid.add(new Label("Nome:"), 0, r);
@@ -2956,13 +3629,11 @@ public class AgendaAdvApp extends Application {
         grid.add(new Label("CPF:"), 0, r);
         grid.add(new VBox(4, txtCpf, lblCpfStatus), 1, r++);
 
-        grid.add(new Label("Senha Gov.br:"), 0, r);
-        grid.add(txtSenha, 1, r++);
+        grid.add(new Label("Status:"), 0, r);
+        grid.add(cmbStatus, 1, r++);
 
-        if (!isNew) {
-            grid.add(new Label("Página Agenda:"), 0, r);
-            grid.add(txtPagina, 1, r++);
-        }
+        grid.add(new Label("Tags / Áreas:"), 0, r);
+        grid.add(tagsBox, 1, r++);
 
         Map<String, Control> dynamicInputs = new LinkedHashMap<>();
         if (!dynamicColumns.isEmpty()) {
@@ -3001,6 +3672,106 @@ public class AgendaAdvApp extends Application {
         spForm.setFitToWidth(true);
         tabPane.getTabs().add(new Tab("Dados", spForm));
 
+        // ---- ABA 2: COFRE DE CREDENCIAIS (1:N) ----
+        ObservableList<CredencialCliente> workingCreds = FXCollections.observableArrayList();
+        for (CredencialCliente c : record.getCredenciais()) {
+            workingCreds.add(c.copy());
+        }
+
+        VBox credsBox = new VBox(12);
+        credsBox.setPadding(new Insets(18));
+
+        Label lblCredInfo = new Label("Armazene quantas credenciais precisar para este cliente (Gov.br, Meu INSS, e-CAC, FGTS, PJe, E-mail...). Todas ficam criptografadas com AES-256-GCM.");
+        lblCredInfo.setWrapText(true);
+        lblCredInfo.setStyle("-fx-font-size: 12px; -fx-text-fill: #475569;");
+
+        TableView<CredencialCliente> tvCreds = new TableView<>(workingCreds);
+        tvCreds.setPrefHeight(210);
+        tvCreds.setPlaceholder(new Label("Nenhuma credencial adicionada. Use o formulário abaixo para incluir."));
+
+        TableColumn<CredencialCliente, String> tcServ = new TableColumn<>("Serviço");
+        tcServ.setPrefWidth(160);
+        tcServ.setCellValueFactory(p -> new SimpleStringProperty(p.getValue().getServico()));
+
+        TableColumn<CredencialCliente, String> tcLogin = new TableColumn<>("Login (opc.)");
+        tcLogin.setPrefWidth(115);
+        tcLogin.setCellValueFactory(p -> new SimpleStringProperty(p.getValue().getUsuarioLogin()));
+
+        TableColumn<CredencialCliente, String> tcSenha = new TableColumn<>("Senha");
+        tcSenha.setPrefWidth(145);
+        tcSenha.setCellValueFactory(p -> new SimpleStringProperty(p.getValue().getSenha()));
+
+        TableColumn<CredencialCliente, String> tcObs = new TableColumn<>("Obs.");
+        tcObs.setPrefWidth(135);
+        tcObs.setCellValueFactory(p -> new SimpleStringProperty(p.getValue().getObservacao()));
+
+        TableColumn<CredencialCliente, CredencialCliente> tcCredAct = new TableColumn<>("");
+        tcCredAct.setPrefWidth(78);
+        tcCredAct.setCellValueFactory(p -> new SimpleObjectProperty<>(p.getValue()));
+        tcCredAct.setCellFactory(col -> new TableCell<>() {
+            @Override
+            protected void updateItem(CredencialCliente item, boolean empty) {
+                super.updateItem(item, empty);
+                if (empty || item == null) {
+                    setGraphic(null);
+                    return;
+                }
+                Button btnCopy = createTableIconAction(UiIcons.copy(13, "#0f766e"), "Copiar senha");
+                btnCopy.setOnAction(e -> copyToClipboardAndToast(item.getSenha(), "✓ Senha (" + item.getServico() + ") copiada!"));
+
+                Button btnRm = createTableIconAction(UiIcons.trash(13, "#dc2626"), "Remover credencial");
+                btnRm.setOnAction(e -> workingCreds.remove(item));
+
+                HBox b = new HBox(4, btnCopy, btnRm);
+                b.setAlignment(Pos.CENTER);
+                setGraphic(b);
+            }
+        });
+        tvCreds.getColumns().addAll(tcServ, tcLogin, tcSenha, tcObs, tcCredAct);
+
+        ComboBox<String> cmbServ = new ComboBox<>(FXCollections.observableArrayList(CredencialCliente.SERVICOS_SUGERIDOS));
+        cmbServ.setEditable(true);
+        cmbServ.getSelectionModel().selectFirst();
+        cmbServ.setPrefWidth(195);
+
+        TextField txtCredLogin = new TextField();
+        txtCredLogin.setPromptText("Login/E-mail (opcional)");
+        txtCredLogin.setPrefWidth(140);
+
+        TextField txtCredPwd = new TextField();
+        txtCredPwd.setPromptText("Senha...");
+        txtCredPwd.setPrefWidth(155);
+        txtCredPwd.setStyle("-fx-font-family: 'Consolas', monospace;");
+
+        TextField txtCredObs = new TextField();
+        txtCredObs.setPromptText("Observação (ex: nível Prata, PIN)...");
+        HBox.setHgrow(txtCredObs, Priority.ALWAYS);
+
+        Button btnAddCred = new Button("Adicionar Credencial", UiIcons.plus(14, "#ffffff"));
+        btnAddCred.setStyle("-fx-background-color: #059669; -fx-text-fill: white; -fx-font-weight: bold; -fx-cursor: hand;");
+        btnAddCred.setOnAction(e -> {
+            String svc = cmbServ.getEditor().getText() != null ? cmbServ.getEditor().getText().trim() : "";
+            String pwd = txtCredPwd.getText() != null ? txtCredPwd.getText().trim() : "";
+            String lgn = txtCredLogin.getText() != null ? txtCredLogin.getText().trim() : "";
+            String obs = txtCredObs.getText() != null ? txtCredObs.getText().trim() : "";
+            if (svc.isEmpty()) svc = CredencialCliente.SERVICO_GOV_BR;
+            if (pwd.isEmpty() && lgn.isEmpty()) return;
+            workingCreds.add(new CredencialCliente(svc, lgn, pwd, obs));
+            txtCredLogin.clear();
+            txtCredPwd.clear();
+            txtCredObs.clear();
+        });
+
+        HBox addCredRow1 = new HBox(8, cmbServ, txtCredLogin, txtCredPwd);
+        HBox addCredRow2 = new HBox(8, txtCredObs, btnAddCred);
+        addCredRow2.setAlignment(Pos.CENTER_LEFT);
+
+        credsBox.getChildren().addAll(lblCredInfo, tvCreds, new Separator(), addCredRow1, addCredRow2);
+        Tab tabCreds = new Tab("Credenciais (" + workingCreds.size() + ")", credsBox);
+        workingCreds.addListener((ListChangeListener<CredencialCliente>) c ->
+                tabCreds.setText("Credenciais (" + workingCreds.size() + ")"));
+        tabPane.getTabs().add(tabCreds);
+
         if (!isNew) {
             tabPane.getTabs().add(buildClienteAlertasHistoricoTab(record));
             tabPane.getTabs().add(buildHistoricoEdicoesTab(record));
@@ -3015,16 +3786,37 @@ public class AgendaAdvApp extends Application {
         btnSave.setOnAction(e -> {
             if (txtNome.getText() == null || txtNome.getText().isBlank()) return;
 
+            // Se o usuário digitou uma credencial no formulário mas esqueceu de clicar em "Adicionar Credencial", inclui automaticamente!
+            String pendingPwd = txtCredPwd.getText() != null ? txtCredPwd.getText().trim() : "";
+            String pendingLgn = txtCredLogin.getText() != null ? txtCredLogin.getText().trim() : "";
+            if (!pendingPwd.isEmpty() || !pendingLgn.isEmpty()) {
+                String svc = cmbServ.getEditor().getText() != null && !cmbServ.getEditor().getText().isBlank()
+                        ? cmbServ.getEditor().getText().trim() : CredencialCliente.SERVICO_GOV_BR;
+                workingCreds.add(new CredencialCliente(svc, pendingLgn, pendingPwd,
+                        txtCredObs.getText() != null ? txtCredObs.getText().trim() : ""));
+            }
+
             ClienteRecord anterior = new ClienteRecord();
             anterior.setNome(record.getNome());
             anterior.setCpfFormatado(record.getCpfFormatado());
-            anterior.setSenhaGov(record.getSenhaGov());
-            anterior.setPaginaAgenda(record.getPaginaAgenda());
+            anterior.setStatus(record.getStatus());
+            anterior.setTags(record.getTags());
+            anterior.setCredenciais(record.getCredenciais());
 
             record.setNome(txtNome.getText().trim());
             record.setCpfFormatado(CpfValidator.formatCpf(txtCpf.getText()));
-            record.setSenhaGov(txtSenha.getText().trim());
-            record.setPaginaAgenda(isNew ? "" : txtPagina.getText().trim());
+            String stLabel = cmbStatus.getValue();
+            record.setStatus("Pendente".equalsIgnoreCase(stLabel) ? ClienteRecord.STATUS_PENDENTE
+                    : ("Arquivado".equalsIgnoreCase(stLabel) ? ClienteRecord.STATUS_ARQUIVADO : ClienteRecord.STATUS_ATIVO));
+
+            List<TagCliente> selectedTags = new ArrayList<>();
+            for (Map.Entry<TagCliente, CheckBox> entry : tagCheckboxes.entrySet()) {
+                if (entry.getValue().isSelected()) {
+                    selectedTags.add(entry.getKey());
+                }
+            }
+            record.setTags(selectedTags);
+            record.setCredenciais(new ArrayList<>(workingCreds));
 
             for (Map.Entry<String, Control> entry : dynamicInputs.entrySet()) {
                 Control ctrl = entry.getValue();
@@ -3055,7 +3847,7 @@ public class AgendaAdvApp extends Application {
             Button btnDel = createTableIconAction(UiIcons.trash(15, "#dc2626"), "Excluir registro");
             btnDel.setOnAction(e -> {
                 Alert confirm = new Alert(Alert.AlertType.CONFIRMATION,
-                        "Excluir o registro de " + record.getNome() + "?", ButtonType.YES, ButtonType.NO);
+                        "Excluir o registro de " + record.getNome() + " e todas as suas credenciais?", ButtonType.YES, ButtonType.NO);
                 confirm.initOwner(dialog);
                 if (confirm.showAndWait().orElse(ButtonType.NO) == ButtonType.YES) {
                     clienteService.excluirCliente(record.getId());
@@ -3082,7 +3874,7 @@ public class AgendaAdvApp extends Application {
         root.setCenter(tabPane);
         root.setBottom(footer);
 
-        Scene scene = new Scene(root, 650, 540);
+        Scene scene = new Scene(root, 700, 580);
         dialog.setScene(scene);
         dialog.show();
     }
