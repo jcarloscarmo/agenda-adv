@@ -3,6 +3,7 @@ package br.adv.agenda.service;
 import br.adv.agenda.model.ClienteRecord;
 import br.adv.agenda.model.ColunaDinamica;
 import br.adv.agenda.security.JwtJweTokenService;
+import br.adv.agenda.util.AppDiagnostics;
 import javafx.geometry.Insets;
 import javafx.geometry.Pos;
 import javafx.print.PageLayout;
@@ -236,7 +237,17 @@ public class PrintFichaService {
                         onVisitUpdated.run();
                     }
                     dialog.close();
+                } else {
+                    throw AppDiagnostics.illegalState("ERR-PRINT-JOB-01",
+                            "O spooler/driver de impressão do Windows recusou a página da ficha de '"
+                                    + cliente.getNome() + "'", null);
                 }
+            } catch (Exception e) {
+                AppDiagnostics.logError("ERR-PRINT-HW-02",
+                        "Falha ao imprimir ficha do cliente '" + cliente.getNome() + "'", e);
+                throw (e instanceof RuntimeException re) ? re
+                        : AppDiagnostics.illegalState("ERR-PRINT-HW-02",
+                                "Falha ao imprimir ficha do cliente '" + cliente.getNome() + "'", e);
             } finally {
                 printableNode.getTransforms().remove(scaleTransform);
             }

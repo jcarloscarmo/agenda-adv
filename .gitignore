@@ -21,9 +21,13 @@ src/main/resources/seed/
 
 # Build Maven e Executável Empacotado Local
 target/
+dist/
 AgendaAdv/
+*.msi
+*.zip
 dependency-reduced-pom.xml
 aplicar_atualizacao.bat
+Corrigir_AgendaAdv_Cliente.bat
 
 # IDE / OS
 .idea/

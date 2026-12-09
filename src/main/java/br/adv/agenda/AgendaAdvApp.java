@@ -15,6 +15,7 @@ import br.adv.agenda.service.ClienteService;
 import br.adv.agenda.service.ExcelService;
 import br.adv.agenda.service.PrintFichaService;
 import br.adv.agenda.service.UpdateService;
+import br.adv.agenda.util.AppDiagnostics;
 import br.adv.agenda.util.CpfValidator;
 import br.adv.agenda.util.SoundAndIconHelper;
 import br.adv.agenda.util.TextNormalizer;
@@ -53,6 +54,7 @@ import javafx.stage.StageStyle;
 import javafx.util.Duration;
 
 import java.io.File;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -159,17 +161,45 @@ public class AgendaAdvApp extends Application {
         this.mainStage.setTitle("AgendaAdv • Gestão de Clientes e Credenciais Gov.br");
         SoundAndIconHelper.applyAppIcon(this.mainStage);
 
-        this.cryptoService = new FieldEncryptionService();
-        this.tokenService = new JwtJweTokenService();
-        this.dbManager = new DatabaseManager();
-        this.excelService = new ExcelService();
-        this.clienteService = new ClienteService(dbManager, cryptoService, tokenService, excelService);
-        this.backupService = new BackupService(dbManager);
-        this.printFichaService = new PrintFichaService(tokenService, clienteService);
-        this.updateService = new UpdateService(backupService);
+        Thread.currentThread().setUncaughtExceptionHandler((thread, throwable) -> {
+            if (isUnauthorizedSessionThrowable(throwable)) {
+                AppDiagnostics.logError("ERR-UI-SESSION-01",
+                        "Operação interceptada sem sessão ativa na Thread JavaFX (" + thread.getName() + ")", throwable);
+                Platform.runLater(() -> {
+                    if (mainStage != null && mainStage.isShowing()) {
+                        mainStage.hide();
+                    }
+                    if (splashStage == null || !splashStage.isShowing()) {
+                        showSplashScreen("Sessão encerrada. Faça login para continuar.");
+                    }
+                });
+                return;
+            }
+            AppDiagnostics.logError("ERR-UI-FXTHREAD-99",
+                    "Exceção não tratada na Thread JavaFX (" + thread.getName() + ")", throwable);
+            Platform.runLater(() -> showDetailedExceptionAlert(
+                    "ERR-UI-FXTHREAD-99", "Erro Inesperado na Operação", throwable));
+        });
 
-        String savedMirror = clienteService.obterConfiguracao("mirror_backup_folder", "");
-        backupService.setMirrorBackupFolder(savedMirror);
+        try {
+            this.cryptoService = new FieldEncryptionService();
+            this.tokenService = new JwtJweTokenService();
+            this.dbManager = new DatabaseManager();
+            this.excelService = new ExcelService();
+            this.clienteService = new ClienteService(dbManager, cryptoService, tokenService, excelService);
+            this.backupService = new BackupService(dbManager);
+            this.printFichaService = new PrintFichaService(tokenService, clienteService);
+            this.updateService = new UpdateService(backupService);
+
+            String savedMirror = clienteService.obterConfiguracao("mirror_backup_folder", "");
+            backupService.setMirrorBackupFolder(savedMirror);
+        } catch (Throwable ex) {
+            AppDiagnostics.logError("ERR-UI-START-01",
+                    "Falha crítica ao inicializar serviços e banco de dados criptografado na abertura", ex);
+            showDetailedExceptionAlert("ERR-UI-START-01",
+                    "Falha ao Inicializar Banco de Dados / Serviços do Sistema", ex);
+            return;
+        }
 
         tokenService.setOnSessionExpiredCallback(() -> Platform.runLater(() -> {
             stopAlertScheduler();
@@ -179,7 +209,9 @@ public class AgendaAdvApp extends Application {
             if (mainStage.isShowing()) {
                 mainStage.hide();
             }
-            showSplashScreen("Sessão bloqueada por inatividade");
+            if (splashStage == null || !splashStage.isShowing()) {
+                showSplashScreen("Sessão encerrada. Faça login para continuar.");
+            }
         }));
 
         this.mainStage.setOnCloseRequest(e -> {
@@ -189,6 +221,19 @@ public class AgendaAdvApp extends Application {
         Runtime.getRuntime().addShutdownHook(new Thread(this::executeBackupOnce));
 
         showSplashScreen(null);
+    }
+
+    private boolean isUnauthorizedSessionThrowable(Throwable throwable) {
+        Throwable current = throwable;
+        int depth = 0;
+        while (current != null && depth < 15) {
+            if (current instanceof UnauthorizedSessionException) {
+                return true;
+            }
+            current = current.getCause();
+            depth++;
+        }
+        return false;
     }
 
     private void executeBackupOnce() {
@@ -295,9 +340,26 @@ public class AgendaAdvApp extends Application {
                     lblStatus.setText("Encerrando o sistema com segurança...");
                 }),
                 new KeyFrame(Duration.millis(920), e -> {
-                    progressStage.close();
+                    try {
+                        progressStage.close();
+                        if (mainStage != null && mainStage.isShowing()) {
+                            mainStage.close();
+                        }
+                        if (splashStage != null && splashStage.isShowing()) {
+                            splashStage.close();
+                        }
+                    } catch (Exception ignored) {
+                    }
+                    Thread exitWatchdog = new Thread(() -> {
+                        try {
+                            Thread.sleep(350);
+                        } catch (InterruptedException ignored) {
+                        }
+                        System.exit(0);
+                    }, "Clean-Win32-Exit-Watchdog");
+                    exitWatchdog.setDaemon(true);
+                    exitWatchdog.start();
                     Platform.exit();
-                    System.exit(0);
                 })
         );
         progressAnim.play();
@@ -416,6 +478,11 @@ public class AgendaAdvApp extends Application {
                         + "-fx-border-color: #ef4444; -fx-border-radius: 10; -fx-background-radius: 10; -fx-font-size: 14px; -fx-padding: 0 14 0 14;");
                 pwdField.selectAll();
                 pwdField.requestFocus();
+            } catch (Throwable ex) {
+                AppDiagnostics.logError("ERR-UI-UNLOCK-02",
+                        "Falha ao carregar janela principal e dados após autenticação", ex);
+                showDetailedExceptionAlert("ERR-UI-UNLOCK-02",
+                        "Erro ao Carregar Painel Principal Após Desbloqueio", ex);
             }
         };
 
@@ -1351,7 +1418,12 @@ public class AgendaAdvApp extends Application {
                 createQuickActionChip(UiIcons.settings(16, "#4f46e5"), "Colunas Extras", () -> switchView("SETTINGS")),
                 createQuickActionChip(UiIcons.database(16, "#0f766e"), "Backup Agora", () -> {
                     Path p = backupService.createEncryptedBackup("manual");
-                    if (p != null) showToast("✓ Backup salvo em: " + p.getFileName());
+                    if (p != null) {
+                        showToast("✓ Backup salvo em: " + p.getFileName());
+                    } else {
+                        showDetailedExceptionAlert("ERR-BKP-CREATE-05", "Falha ao Gerar Backup Manual",
+                                new IllegalStateException(backupService.getLastBackupErrorMessage()));
+                    }
                 })
         );
         quickActionsRow.setAlignment(Pos.CENTER_LEFT);
@@ -2365,8 +2437,14 @@ public class AgendaAdvApp extends Application {
         colCard.setPadding(new Insets(18));
         colCard.setStyle("-fx-background-color: white; -fx-background-radius: 14; -fx-border-color: #e2e8f0; -fx-border-radius: 14;");
 
-        Label lblBkpHeader = new Label("Backup Automático & Impressão");
+        Label lblBkpHeader = new Label("Banco de Dados Ativo, Backup Automático & Impressão");
         lblBkpHeader.setStyle("-fx-font-size: 15px; -fx-font-weight: bold; -fx-text-fill: #0f172a;");
+
+        String migrationNote = DatabaseManager.getLastMigrationSummary();
+        Label lblDbActivePath = new Label("Banco de dados em uso: " + dbManager.getDbPath()
+                + (migrationNote != null && !migrationNote.isBlank() ? "\n✓ " + migrationNote : ""));
+        lblDbActivePath.setWrapText(true);
+        lblDbActivePath.setStyle("-fx-text-fill: #1e40af; -fx-font-size: 12px; -fx-font-weight: bold;");
 
         Label lblBkpInfo = new Label("O sistema gera automaticamente um backup criptografado em '"
                 + backupService.getBackupDir() + "' sempre que é fechado.");
@@ -2374,7 +2452,7 @@ public class AgendaAdvApp extends Application {
 
         TextField txtMirror = new TextField(backupService.getMirrorBackupFolder());
         txtMirror.setPromptText("Pasta espelho opcional (Pendrive / OneDrive / Google Drive)...");
-        txtMirror.setPrefWidth(360);
+        txtMirror.setPrefWidth(320);
 
         Button btnPickDir = new Button("Pasta...", UiIcons.database(14, "#334155"));
         btnPickDir.setOnAction(e -> {
@@ -2392,7 +2470,57 @@ public class AgendaAdvApp extends Application {
         btnBackupNow.setStyle("-fx-background-color: #059669; -fx-text-fill: white; -fx-font-weight: bold; -fx-cursor: hand;");
         btnBackupNow.setOnAction(e -> {
             Path p = backupService.createEncryptedBackup("manual");
-            if (p != null) showToast("✓ Backup criptografado salvo: " + p.getFileName());
+            if (p != null) {
+                showToast("✓ Backup criptografado salvo: " + p.getFileName());
+            } else {
+                showDetailedExceptionAlert("ERR-BKP-CREATE-05", "Falha ao Gerar Backup Criptografado",
+                        new IllegalStateException(backupService.getLastBackupErrorMessage()));
+            }
+        });
+
+        Button btnImportDb = new Button("Importar / Restaurar Banco (.db)", UiIcons.database(14, "#1e40af"));
+        btnImportDb.setStyle("-fx-cursor: hand; -fx-font-weight: bold;");
+        btnImportDb.setTooltip(new Tooltip("Selecionar um arquivo agenda_adv.db existente ou backup para usar no sistema"));
+        btnImportDb.setOnAction(e -> {
+            FileChooser fc = new FileChooser();
+            fc.setTitle("Selecionar Banco de Dados Criptografado do AgendaAdv (.db)");
+            fc.getExtensionFilters().add(new FileChooser.ExtensionFilter("Banco AgendaAdv (*.db)", "*.db"));
+            if (Files.exists(backupService.getBackupDir())) {
+                fc.setInitialDirectory(backupService.getBackupDir().toFile());
+            }
+            File chosen = fc.showOpenDialog(mainStage);
+            if (chosen != null) {
+                try {
+                    DatabaseManager.DbInspection info = DatabaseManager.inspectDatabase(
+                            chosen.toPath(), br.adv.agenda.security.AppSecretsConfig.getDbMasterPassword());
+                    if (!info.validEncryptedDb()) {
+                        showDetailedExceptionAlert("ERR-DB-IMPORT-INVALID-06", "Banco de Dados Inválido",
+                                new IllegalArgumentException("[ERR-DB-IMPORT-INVALID-06] O arquivo selecionado ('"
+                                        + chosen.getName() + "') não é um banco criptografado SQLCipher válido do AgendaAdv."));
+                        return;
+                    }
+                    Alert confirm = new Alert(Alert.AlertType.CONFIRMATION,
+                            "Arquivo validado com sucesso!\n\n"
+                                    + "• Total de clientes: " + info.totalClientes() + "\n"
+                                    + "• Clientes revisados (Azul): " + info.blueCount() + "\n"
+                                    + "• Alertas registrados: " + info.avisosCount() + "\n"
+                                    + "• Histórico de edições: " + info.histEdicoesCount() + "\n\n"
+                                    + "Um backup automático do banco atual será salvo antes da importação.\n"
+                                    + "Deseja carregar este banco de dados agora?",
+                            ButtonType.YES, ButtonType.NO);
+                    confirm.initOwner(mainStage);
+                    confirm.setTitle("Confirmar Importação de Banco de Dados");
+                    if (confirm.showAndWait().orElse(ButtonType.NO) == ButtonType.YES) {
+                        dbManager.importExternalDatabase(chosen.toPath(), backupService.getBackupDir());
+                        reloadAllDataFromEncryptedDb();
+                        lblDbActivePath.setText("Banco de dados em uso: " + dbManager.getDbPath()
+                                + " (Importado de " + chosen.getName() + ")");
+                        showToast("✓ Banco de dados importado com sucesso (" + info.totalClientes() + " clientes)!");
+                    }
+                } catch (Exception ex) {
+                    showDetailedExceptionAlert("ERR-DB-IMPORT-COPY-07", "Erro ao Importar Banco de Dados", ex);
+                }
+            }
         });
 
         TextField txtHeaderPrint = new TextField(
@@ -2405,10 +2533,11 @@ public class AgendaAdvApp extends Application {
             showToast("✓ Cabeçalho de impressão salvo!");
         });
 
-        VBox bkpCard = new VBox(12,
+        VBox bkpCard = new VBox(10,
                 lblBkpHeader,
+                lblDbActivePath,
                 lblBkpInfo,
-                new HBox(10, new Label("Pasta Espelho:"), txtMirror, btnPickDir, btnBackupNow),
+                new HBox(10, new Label("Pasta Espelho:"), txtMirror, btnPickDir, btnBackupNow, btnImportDb),
                 new Separator(),
                 new HBox(10, new Label("Título na Ficha Impressa:"), txtHeaderPrint, btnSaveHeader)
         );
@@ -2470,8 +2599,18 @@ public class AgendaAdvApp extends Application {
                     Path applied = updateService.applyLocalOfflineUpdatePackage(pkg);
                     lblUpdStatus.setText("✓ Pacote de atualização preparado (" + applied.getFileName() + "). Backup preventivo realizado!");
                     showToast("✓ Atualização preparada com backup automático!");
+                    Alert askRestart = new Alert(Alert.AlertType.CONFIRMATION,
+                            "Pacote de atualização validado e backup criptografado salvo em 'backups/'.\n\n"
+                                    + "Deseja reiniciar o AgendaAdv agora para concluir a atualização (seus dados serão 100% preservados)?",
+                            ButtonType.YES, ButtonType.NO);
+                    askRestart.initOwner(mainStage);
+                    askRestart.setTitle("Reiniciar e Aplicar Atualização");
+                    if (askRestart.showAndWait().orElse(ButtonType.NO) == ButtonType.YES) {
+                        updateService.launchPendingUpdateScript();
+                        showShutdownBackupProgressAndExit();
+                    }
                 } catch (Exception ex) {
-                    showAlert(Alert.AlertType.ERROR, "Erro ao Aplicar Atualização", ex.getMessage());
+                    showDetailedExceptionAlert("ERR-UPD-LOCALAPPLY-06", "Erro ao Aplicar Pacote de Atualização Local", ex);
                 }
             }
         });
@@ -2519,9 +2658,17 @@ public class AgendaAdvApp extends Application {
                         progressBar.setVisible(false);
                         progressBar.setManaged(false);
                         lblStatus.setText("✓ Atualização v" + info.latestVersion() + " baixada em: " + saved.toString());
-                        showAlert(Alert.AlertType.INFORMATION, "Atualização Pronta",
+                        Alert askRestart = new Alert(Alert.AlertType.CONFIRMATION,
                                 "O pacote v" + info.latestVersion() + " foi baixado em:\n" + saved
-                                        + "\n\nUm backup criptografado preventivo foi salvo em 'backups/'.");
+                                        + "\n\nUm backup criptografado preventivo foi salvo em 'backups/'."
+                                        + "\n\nDeseja reiniciar o AgendaAdv agora para aplicar a atualização automaticamente?",
+                                ButtonType.YES, ButtonType.NO);
+                        askRestart.initOwner(mainStage);
+                        askRestart.setTitle("Atualização Pronta");
+                        if (askRestart.showAndWait().orElse(ButtonType.NO) == ButtonType.YES) {
+                            updateService.launchPendingUpdateScript();
+                            showShutdownBackupProgressAndExit();
+                        }
                     });
                 } catch (Exception ex) {
                     Platform.runLater(() -> {
@@ -3070,7 +3217,7 @@ public class AgendaAdvApp extends Application {
                 showToast("✓ Excel exportado: " + target.getName());
             }
         } catch (Exception ex) {
-            showAlert(Alert.AlertType.ERROR, "Erro na Exportação", ex.getMessage());
+            showDetailedExceptionAlert("ERR-EXCEL-EXPORT-03", "Erro na Exportação para Excel (.xlsx)", ex);
         }
     }
 
@@ -3139,6 +3286,54 @@ public class AgendaAdvApp extends Application {
         alert.setTitle(title);
         alert.setHeaderText(null);
         alert.setContentText(content);
+        alert.showAndWait();
+    }
+
+    /**
+     * Exibe um diálogo de erro estruturado e denominado (Código de Erro + Etapa + Causa Raiz + Caminho do Log),
+     * com área expansível de StackTrace e botão "Copiar Diagnóstico Completo" para facilitar suporte imediato.
+     */
+    private void showDetailedExceptionAlert(String errorCode, String operationTitle, Throwable ex) {
+        String formattedSummary = AppDiagnostics.formatError(errorCode, operationTitle, ex);
+        String fullReport = AppDiagnostics.buildFullTechnicalReport(errorCode, operationTitle, ex);
+
+        Alert alert = new Alert(Alert.AlertType.ERROR);
+        if (mainStage != null && mainStage.isShowing()) {
+            alert.initOwner(mainStage);
+        } else if (splashStage != null && splashStage.isShowing()) {
+            alert.initOwner(splashStage);
+        }
+        alert.setTitle("Diagnóstico de Erro • " + errorCode);
+        alert.setHeaderText("[" + errorCode + "] " + operationTitle);
+        alert.setContentText(formattedSummary
+                + "\n\n📄 Log gravado automaticamente em:\n" + AppDiagnostics.getErrorLogFilePath());
+
+        TextArea txtTrace = new TextArea(fullReport);
+        txtTrace.setEditable(false);
+        txtTrace.setWrapText(false);
+        txtTrace.setPrefWidth(640);
+        txtTrace.setPrefHeight(260);
+        txtTrace.setStyle("-fx-font-family: 'Consolas', monospace; -fx-font-size: 11px;");
+
+        Button btnCopyReport = new Button("📋 Copiar Diagnóstico Completo");
+        btnCopyReport.setStyle("-fx-background-color: #2563eb; -fx-text-fill: white; -fx-font-weight: bold; -fx-cursor: hand;");
+        btnCopyReport.setOnAction(e -> {
+            ClipboardContent cc = new ClipboardContent();
+            cc.putString(fullReport);
+            Clipboard.getSystemClipboard().setContent(cc);
+            btnCopyReport.setText("✓ Diagnóstico Copiado para a Área de Transferência!");
+        });
+
+        VBox expandableBox = new VBox(8,
+                new Label("Detalhes Técnicos e Pilha de Execução (Stack Trace):"),
+                txtTrace,
+                btnCopyReport
+        );
+        expandableBox.setPadding(new Insets(10, 0, 0, 0));
+
+        alert.getDialogPane().setExpandableContent(expandableBox);
+        alert.getDialogPane().setExpanded(true);
+        alert.getDialogPane().setMinWidth(680);
         alert.showAndWait();
     }
 }

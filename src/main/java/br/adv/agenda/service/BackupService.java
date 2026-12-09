@@ -1,6 +1,8 @@
 package br.adv.agenda.service;
 
+import br.adv.agenda.Launcher;
 import br.adv.agenda.db.DatabaseManager;
+import br.adv.agenda.util.AppDiagnostics;
 
 import java.io.File;
 import java.io.IOException;
@@ -19,7 +21,7 @@ import java.util.stream.Stream;
 
 /**
  * Serviço de Backup Automático Criptografado ao Fechar o Sistema (RF07)
- * e Gerenciamento de Backups Manuais / Pasta Espelho.
+ * e Gerenciamento de Backups Manuais / Pasta Espelho / Sincronização de Banco Preservado.
  *
  * O arquivo copiado preserva a criptografia SQLCipher do banco local
  * e todos os campos internos criptografados com AES-256-GCM.
@@ -32,9 +34,20 @@ public class BackupService {
     private final DatabaseManager dbManager;
     private final Path backupDir;
     private volatile String mirrorBackupFolder = "";
+    private volatile String lastBackupErrorMessage = "";
 
     public BackupService(DatabaseManager dbManager) {
-        this(dbManager, Paths.get("backups"));
+        this(dbManager, resolveDefaultBackupDir(dbManager));
+    }
+
+    private static Path resolveDefaultBackupDir(DatabaseManager dbManager) {
+        if (dbManager != null && dbManager.getDbPath() != null) {
+            Path dataDir = dbManager.getDbPath().toAbsolutePath().getParent();
+            if (dataDir != null && dataDir.getParent() != null) {
+                return dataDir.getParent().resolve("backups");
+            }
+        }
+        return Launcher.resolveWritableAppDataDirectory().resolve("backups");
     }
 
     public BackupService(DatabaseManager dbManager, Path backupDir) {
@@ -43,12 +56,17 @@ public class BackupService {
         try {
             Files.createDirectories(this.backupDir);
         } catch (IOException e) {
-            System.err.println("Aviso: Não foi possível criar diretório de backups: " + e.getMessage());
+            AppDiagnostics.logWarning("ERR-BKP-DIR-01",
+                    "Não foi possível criar diretório de backups em '" + this.backupDir + "'", e);
         }
     }
 
     public Path getBackupDir() {
         return backupDir;
+    }
+
+    public String getLastBackupErrorMessage() {
+        return lastBackupErrorMessage;
     }
 
     public String getMirrorBackupFolder() {
@@ -64,6 +82,7 @@ public class BackupService {
      * ou manualmente pelo usuário na tela de Ajustes).
      */
     public synchronized Path createEncryptedBackup(String prefixTag) {
+        this.lastBackupErrorMessage = "";
         try {
             Files.createDirectories(backupDir);
             String timestamp = LocalDateTime.now().format(FILE_TS_FMT);
@@ -74,12 +93,27 @@ public class BackupService {
             // Garante flush/checkpoint do SQLite antes da cópia
             try (Connection conn = dbManager.getConnection(); Statement stmt = conn.createStatement()) {
                 stmt.execute("PRAGMA wal_checkpoint(TRUNCATE);");
-            } catch (Exception ignored) {
+            } catch (Exception e) {
+                AppDiagnostics.logWarning("ERR-BKP-CHECKPOINT-02",
+                        "Aviso ao executar PRAGMA wal_checkpoint antes do backup", e);
             }
 
             Path sourceDb = dbManager.getDbPath();
             if (Files.exists(sourceDb)) {
                 Files.copy(sourceDb, targetPath, StandardCopyOption.REPLACE_EXISTING);
+            }
+
+            // Se um banco externo original foi migrado na instalação MSI, mantém sincronizado também
+            Path externalOrigin = DatabaseManager.getDetectedExternalOriginDbPath();
+            if (externalOrigin != null
+                    && !externalOrigin.toAbsolutePath().normalize().equals(sourceDb.toAbsolutePath().normalize())
+                    && Files.exists(externalOrigin.getParent())) {
+                try {
+                    Files.copy(targetPath, externalOrigin, StandardCopyOption.REPLACE_EXISTING);
+                } catch (Exception e) {
+                    AppDiagnostics.logWarning("ERR-BKP-SYNCORIGIN-03",
+                            "Aviso ao sincronizar backup com o arquivo de origem '" + externalOrigin + "'", e);
+                }
             }
 
             // Se houver pasta espelho configurada (ex: pendrive / OneDrive / Google Drive), copia também
@@ -90,14 +124,17 @@ public class BackupService {
                         Files.copy(targetPath, mirrorDir.resolve(fileName), StandardCopyOption.REPLACE_EXISTING);
                     }
                 } catch (Exception e) {
-                    System.err.println("Aviso: Falha ao copiar backup para pasta espelho: " + e.getMessage());
+                    AppDiagnostics.logWarning("ERR-BKP-MIRROR-04",
+                            "Falha ao copiar backup para pasta espelho '" + mirrorBackupFolder + "'", e);
                 }
             }
 
             pruneOldBackups();
             return targetPath;
         } catch (Exception e) {
-            System.err.println("Erro ao gerar backup criptografado: " + e.getMessage());
+            this.lastBackupErrorMessage = AppDiagnostics.formatError("ERR-BKP-CREATE-05",
+                    "Erro ao gerar backup criptografado em '" + backupDir + "'", e);
+            AppDiagnostics.logError("ERR-BKP-CREATE-05", this.lastBackupErrorMessage, e);
             return null;
         }
     }

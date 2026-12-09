@@ -2,6 +2,7 @@ package br.adv.agenda.service;
 
 import br.adv.agenda.model.ClienteRecord;
 import br.adv.agenda.model.ColunaDinamica;
+import br.adv.agenda.util.AppDiagnostics;
 import br.adv.agenda.util.CpfValidator;
 import org.apache.poi.ss.usermodel.*;
 import org.apache.poi.ss.util.CellRangeAddress;
@@ -33,7 +34,8 @@ public class ExcelService {
             try (InputStream is = new FileInputStream(localFile)) {
                 return parseExcelStream(is);
             } catch (Exception e) {
-                System.err.println("Aviso: Falha ao ler clientes_agenda.xlsx local, tentando seed embarcado: " + e.getMessage());
+                AppDiagnostics.logWarning("ERR-EXCEL-LOCALSEED-01",
+                        "Falha ao ler clientes_agenda.xlsx local, tentando seed embarcado no JAR", e);
             }
         }
         try (InputStream is = getClass().getResourceAsStream("/seed/clientes_agenda.xlsx")) {
@@ -42,7 +44,8 @@ public class ExcelService {
             }
             return parseExcelStream(is);
         } catch (Exception e) {
-            throw new IllegalStateException("Erro ao carregar dados iniciais do Excel", e);
+            throw AppDiagnostics.illegalState("ERR-EXCEL-JARSEED-02",
+                    "Erro ao carregar dados iniciais do Excel (/seed/clientes_agenda.xlsx)", e);
         }
     }
 
@@ -219,6 +222,10 @@ public class ExcelService {
             try (FileOutputStream fos = new FileOutputStream(targetFile)) {
                 wb.write(fos);
             }
+        } catch (Exception e) {
+            throw AppDiagnostics.illegalState("ERR-EXCEL-EXPORT-03",
+                    "Falha ao exportar planilha Excel para '" + targetFile
+                            + "' (verifique se o arquivo já está aberto em outro programa)", e);
         }
     }
 }

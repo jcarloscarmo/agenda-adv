@@ -8,6 +8,7 @@ import br.adv.agenda.model.HistoricoEdicao;
 import br.adv.agenda.model.HistoricoVisita;
 import br.adv.agenda.security.FieldEncryptionService;
 import br.adv.agenda.security.JwtJweTokenService;
+import br.adv.agenda.util.AppDiagnostics;
 import br.adv.agenda.util.CpfValidator;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -75,7 +76,8 @@ public class ClienteService {
                 ins.executeUpdate();
             }
         } catch (Exception e) {
-            System.err.println("Aviso ao verificar coluna padrão Observações: " + e.getMessage());
+            AppDiagnostics.logWarning("ERR-CLI-DEFAULTCOL-01",
+                    "Aviso ao verificar ou criar coluna padrão 'Observações' no SQLite", e);
         }
     }
 
@@ -87,7 +89,8 @@ public class ClienteService {
                 return;
             }
         } catch (Exception e) {
-            throw new IllegalStateException("Erro ao verificar carga inicial do banco SQLite", e);
+            throw AppDiagnostics.illegalState("ERR-CLI-SEEDCHECK-02",
+                    "Erro ao verificar contagem inicial da tabela 'clientes' no banco SQLite", e);
         }
 
         List<ClienteRecord> seedRecords = excelService.loadSeedRecords();
@@ -143,7 +146,8 @@ public class ClienteService {
                 conn.setAutoCommit(true);
             }
         } catch (Exception e) {
-            throw new IllegalStateException("Erro ao realizar carga inicial criptografada dos 537 clientes", e);
+            throw AppDiagnostics.illegalState("ERR-CLI-SEEDBATCH-03",
+                    "Erro ao realizar carga inicial criptografada dos clientes no banco SQLite", e);
         }
     }
 
@@ -159,7 +163,8 @@ public class ClienteService {
                 list.add(mapRowToRecord(rs));
             }
         } catch (Exception e) {
-            throw new IllegalStateException("Erro ao listar clientes criptografados", e);
+            throw AppDiagnostics.illegalState("ERR-CLI-LIST-04",
+                    "Erro ao listar e descriptografar registros da tabela 'clientes'", e);
         }
         return list;
     }
@@ -262,7 +267,8 @@ public class ClienteService {
             novo.setCpfHmacIndex(hmacIdx);
             return novo;
         } catch (Exception e) {
-            throw new IllegalStateException("Erro ao criar novo cliente criptografado", e);
+            throw AppDiagnostics.illegalState("ERR-CLI-CREATE-05",
+                    "Erro ao cadastrar novo cliente criptografado ('" + novo.getNome() + "')", e);
         }
     }
 
@@ -334,7 +340,9 @@ public class ClienteService {
                 conn.setAutoCommit(true);
             }
         } catch (Exception e) {
-            throw new IllegalStateException("Erro ao atualizar cliente criptografado", e);
+            throw AppDiagnostics.illegalState("ERR-CLI-UPDATE-06",
+                    "Erro ao atualizar dados/histórico do cliente ID #" + atualizado.getId()
+                            + " ('" + atualizado.getNome() + "')", e);
         }
     }
 
@@ -378,7 +386,8 @@ public class ClienteService {
             ps.setInt(4, rec.getId());
             ps.executeUpdate();
         } catch (Exception e) {
-            throw new IllegalStateException("Erro ao alterar status do carimbo", e);
+            throw AppDiagnostics.illegalState("ERR-CLI-STAMP-07",
+                    "Erro ao alterar status do carimbo (" + novoStatus + ") para o cliente ID #" + rec.getId(), e);
         }
     }
 
@@ -405,7 +414,8 @@ public class ClienteService {
                 ps2.executeUpdate();
             }
         } catch (Exception e) {
-            throw new IllegalStateException("Erro ao registrar última visita", e);
+            throw AppDiagnostics.illegalState("ERR-CLI-VISIT-08",
+                    "Erro ao registrar última visita (" + tipoEvento + ") para o cliente ID #" + rec.getId(), e);
         }
     }
 
@@ -416,7 +426,8 @@ public class ClienteService {
             ps.setInt(1, clienteId);
             ps.executeUpdate();
         } catch (Exception e) {
-            throw new IllegalStateException("Erro ao excluir registro", e);
+            throw AppDiagnostics.illegalState("ERR-CLI-DELETE-09",
+                    "Erro ao excluir registro do cliente ID #" + clienteId, e);
         }
     }
 
@@ -441,7 +452,8 @@ public class ClienteService {
                 }
             }
         } catch (Exception e) {
-            throw new IllegalStateException("Erro ao carregar histórico de edições", e);
+            throw AppDiagnostics.illegalState("ERR-CLI-HISTEDIT-10",
+                    "Erro ao carregar histórico de edições do cliente ID #" + clienteId, e);
         }
         return list;
     }
@@ -465,7 +477,8 @@ public class ClienteService {
                 }
             }
         } catch (Exception e) {
-            throw new IllegalStateException("Erro ao carregar histórico de visitas", e);
+            throw AppDiagnostics.illegalState("ERR-CLI-HISTVISIT-11",
+                    "Erro ao carregar histórico de visitas do cliente ID #" + clienteId, e);
         }
         return list;
     }
@@ -503,7 +516,8 @@ public class ClienteService {
             aviso.setCriadoEm(now);
             return aviso;
         } catch (Exception e) {
-            throw new IllegalStateException("Erro ao criar aviso agendado para o cliente", e);
+            throw AppDiagnostics.illegalState("ERR-ALERT-CREATE-12",
+                    "Erro ao criar aviso agendado para o cliente ID #" + clienteId, e);
         }
     }
 
@@ -531,7 +545,8 @@ public class ClienteService {
             ps.setInt(3, avisoId);
             ps.executeUpdate();
         } catch (Exception e) {
-            throw new IllegalStateException("Erro ao encerrar aviso do cliente", e);
+            throw AppDiagnostics.illegalState("ERR-ALERT-CLOSE-13",
+                    "Erro ao encerrar aviso ID #" + avisoId + " do cliente", e);
         }
     }
 
@@ -544,7 +559,8 @@ public class ClienteService {
             ps.setInt(2, avisoId);
             ps.executeUpdate();
         } catch (Exception e) {
-            throw new IllegalStateException("Erro ao adiar aviso", e);
+            throw AppDiagnostics.illegalState("ERR-ALERT-SNOOZE-14",
+                    "Erro ao adiar aviso agendado ID #" + avisoId, e);
         }
     }
 
@@ -555,7 +571,8 @@ public class ClienteService {
             ps.setInt(1, avisoId);
             ps.executeUpdate();
         } catch (Exception e) {
-            throw new IllegalStateException("Erro ao excluir aviso", e);
+            throw AppDiagnostics.illegalState("ERR-ALERT-DELETE-15",
+                    "Erro ao excluir aviso ID #" + avisoId + " do histórico", e);
         }
     }
 
@@ -574,7 +591,8 @@ public class ClienteService {
                 list.add(av);
             }
         } catch (Exception e) {
-            throw new IllegalStateException("Erro ao listar avisos agendados", e);
+            throw AppDiagnostics.illegalState("ERR-ALERT-LISTALL-16",
+                    "Erro ao listar avisos agendados da tabela 'avisos_clientes'", e);
         }
         return list;
     }
@@ -592,7 +610,8 @@ public class ClienteService {
                 }
             }
         } catch (Exception e) {
-            throw new IllegalStateException("Erro ao listar histórico de alertas do cliente", e);
+            throw AppDiagnostics.illegalState("ERR-ALERT-LISTCLI-17",
+                    "Erro ao listar histórico de alertas do cliente ID #" + clienteId, e);
         }
         return list;
     }
@@ -620,7 +639,8 @@ public class ClienteService {
             }
             return av;
         } catch (Exception e) {
-            throw new IllegalStateException("Erro ao ler aviso criptografado", e);
+            throw AppDiagnostics.illegalState("ERR-ALERT-DECRYPT-18",
+                    "Erro ao ler/descriptografar registro de aviso da tabela 'avisos_clientes'", e);
         }
     }
 
@@ -651,7 +671,8 @@ public class ClienteService {
                 cols.add(c);
             }
         } catch (Exception e) {
-            throw new IllegalStateException("Erro ao listar colunas dinâmicas", e);
+            throw AppDiagnostics.illegalState("ERR-COL-LIST-19",
+                    "Erro ao listar colunas dinâmicas personalizadas", e);
         }
         return cols;
     }
@@ -698,7 +719,8 @@ public class ClienteService {
             }
             return col;
         } catch (Exception e) {
-            throw new IllegalStateException("Erro ao criar coluna dinâmica", e);
+            throw AppDiagnostics.illegalState("ERR-COL-CREATE-20",
+                    "Erro ao criar nova coluna dinâmica '" + titulo + "'", e);
         }
     }
 
@@ -723,7 +745,8 @@ public class ClienteService {
             ps.setInt(8, col.getId());
             ps.executeUpdate();
         } catch (Exception e) {
-            throw new IllegalStateException("Erro ao atualizar coluna dinâmica", e);
+            throw AppDiagnostics.illegalState("ERR-COL-UPDATE-21",
+                    "Erro ao atualizar coluna dinâmica ID #" + col.getId() + " ('" + col.getTituloExibicao() + "')", e);
         }
     }
 
@@ -734,7 +757,8 @@ public class ClienteService {
             ps.setInt(1, colId);
             ps.executeUpdate();
         } catch (Exception e) {
-            throw new IllegalStateException("Erro ao excluir coluna dinâmica", e);
+            throw AppDiagnostics.illegalState("ERR-COL-DELETE-22",
+                    "Erro ao excluir coluna dinâmica ID #" + colId, e);
         }
     }
 
@@ -752,7 +776,8 @@ public class ClienteService {
             ps.setString(2, crypto.encrypt(valor != null ? valor : ""));
             ps.executeUpdate();
         } catch (Exception e) {
-            throw new IllegalStateException("Erro ao salvar configuração criptografada", e);
+            throw AppDiagnostics.illegalState("ERR-CFG-SAVE-23",
+                    "Erro ao salvar configuração criptografada '" + chave + "'", e);
         }
     }
 
@@ -766,7 +791,9 @@ public class ClienteService {
                     return crypto.decrypt(rs.getString("valor_enc"));
                 }
             }
-        } catch (Exception ignored) {
+        } catch (Exception e) {
+            AppDiagnostics.logWarning("ERR-CFG-READ-24",
+                    "Aviso ao ler configuração '" + chave + "' (retornando valor padrão)", e);
         }
         return padrao;
     }

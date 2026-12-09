@@ -1,5 +1,6 @@
 package br.adv.agenda.security;
 
+import br.adv.agenda.util.AppDiagnostics;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
@@ -48,7 +49,7 @@ public class JwtJweTokenService {
     // SecurityContextHolder (Sessão Ativa em Memória)
     private volatile String activeBearerToken;
     private volatile Map<String, Object> activeClaims;
-    private volatile long sessionTtlSeconds = 30 * 60; // 30 minutos padrão (renovável por sliding window)
+    private volatile long sessionTtlSeconds = 0L; // 0 = sem expiração por inatividade (mantém logado até fechar o programa)
     private volatile Runnable onSessionExpiredCallback;
 
     public JwtJweTokenService() {
@@ -68,7 +69,8 @@ public class JwtJweTokenService {
 
             this.accessPasswordHash = computePasswordHash(expectedAccessPassword);
         } catch (Exception e) {
-            throw new IllegalStateException("Falha ao inicializar JwtJweTokenService", e);
+            throw AppDiagnostics.illegalState("ERR-AUTH-INIT-01",
+                    "Falha ao inicializar provedor de autenticação e tokens JWE/JWT", e);
         }
     }
 
@@ -78,7 +80,8 @@ public class JwtJweTokenService {
             KeySpec spec = new PBEKeySpec(rawPassword.toCharArray(), TOKEN_SALT, 32768, 256);
             return factory.generateSecret(spec).getEncoded();
         } catch (Exception e) {
-            throw new IllegalStateException("Erro ao calcular hash de senha", e);
+            throw AppDiagnostics.illegalState("ERR-AUTH-HASH-02",
+                    "Erro ao calcular hash PBKDF2 da senha de acesso", e);
         }
     }
 
@@ -87,15 +90,16 @@ public class JwtJweTokenService {
      */
     public synchronized String authenticateAndIssueToken(String inputPassword) {
         if (inputPassword == null) {
-            throw new UnauthorizedSessionException("Senha de acesso não informada.");
+            throw new UnauthorizedSessionException("[ERR-AUTH-EMPTY-03] Senha de acesso não informada.");
         }
         byte[] candidateHash = computePasswordHash(inputPassword.trim());
         if (!MessageDigest.isEqual(this.accessPasswordHash, candidateHash)) {
-            throw new UnauthorizedSessionException("Senha de acesso inválida.");
+            throw new UnauthorizedSessionException("[ERR-AUTH-INVALID-04] Senha de acesso inválida.");
         }
 
         long now = Instant.now().getEpochSecond();
-        long exp = now + sessionTtlSeconds;
+        long ttl = this.sessionTtlSeconds;
+        long exp = ttl > 0 ? (now + ttl) : 0L; // 0 = sem expiração automática
         String jti = UUID.randomUUID().toString();
 
         Map<String, Object> header = new LinkedHashMap<>();
@@ -149,7 +153,8 @@ public class JwtJweTokenService {
 
             return signingInput + "." + signatureB64;
         } catch (Exception e) {
-            throw new IllegalStateException("Erro ao construir Token JWE/JWT criptografado", e);
+            throw AppDiagnostics.illegalState("ERR-AUTH-BUILD-05",
+                    "Erro ao construir e assinar Token JWE/JWT criptografado", e);
         }
     }
 
@@ -168,14 +173,14 @@ public class JwtJweTokenService {
     public synchronized Map<String, Object> validateRequestToken(String requiredScope) {
         if (this.activeBearerToken == null || !this.activeBearerToken.startsWith("Bearer ")) {
             triggerSessionExpired();
-            throw new UnauthorizedSessionException("Sessão bloqueada: Token JWE ausente no SecurityContext.");
+            throw new UnauthorizedSessionException("[ERR-AUTH-MISSING-06] Sessão bloqueada: Token JWE ausente no SecurityContext.");
         }
 
         String rawToken = this.activeBearerToken.substring("Bearer ".length()).trim();
         String[] parts = rawToken.split("\\.");
         if (parts.length != 4) {
             revokeSession();
-            throw new UnauthorizedSessionException("Formato de Token JWE inválido.");
+            throw new UnauthorizedSessionException("[ERR-AUTH-FORMAT-07] Formato estrutural do Token JWE inválido (esperadas 4 partes).");
         }
 
         try {
@@ -191,7 +196,7 @@ public class JwtJweTokenService {
                     providedSigB64.getBytes(StandardCharsets.UTF_8),
                     expectedSigB64.getBytes(StandardCharsets.UTF_8))) {
                 revokeSession();
-                throw new UnauthorizedSessionException("Assinatura criptográfica do Token JWE inválida.");
+                throw new UnauthorizedSessionException("[ERR-AUTH-SIG-08] Assinatura criptográfica HMAC-SHA256 do Token JWE inválida.");
             }
 
             byte[] iv = Base64.getUrlDecoder().decode(ivB64);
@@ -207,29 +212,32 @@ public class JwtJweTokenService {
                     claimsBytes, new TypeReference<Map<String, Object>>() {});
 
             long now = Instant.now().getEpochSecond();
-            long exp = ((Number) claims.get("exp")).longValue();
-            if (now > exp) {
+            long ttl = this.sessionTtlSeconds;
+            long exp = ((Number) claims.getOrDefault("exp", 0L)).longValue();
+            if (ttl > 0 && exp > 0 && now > exp) {
                 revokeSession();
                 triggerSessionExpired();
-                throw new UnauthorizedSessionException("Token JWE expirado por inatividade.");
+                throw new UnauthorizedSessionException("[ERR-AUTH-EXPIRED-09] Token JWE expirado por inatividade.");
             }
 
             if (requiredScope != null && !requiredScope.isBlank()) {
                 @SuppressWarnings("unchecked")
                 List<String> authorities = (List<String>) claims.get("authorities");
                 if (authorities == null || !authorities.contains(requiredScope)) {
-                    throw new UnauthorizedSessionException("Token não possui o escopo exigido: " + requiredScope);
+                    throw new UnauthorizedSessionException("[ERR-AUTH-SCOPE-10] Token JWE não possui o escopo exigido: " + requiredScope);
                 }
             }
 
-            // Sliding Expiration: renova o exp a cada requisição autenticada com sucesso
-            claims.put("exp", now + sessionTtlSeconds);
-            Map<String, Object> header = new LinkedHashMap<>();
-            header.put("alg", "dir+HS256");
-            header.put("enc", "A256GCM");
-            header.put("typ", "JWE+JWT");
-            this.activeBearerToken = "Bearer " + buildEncryptedSignedToken(header, claims);
-            this.activeClaims = claims;
+            // Sliding Expiration: renova o exp apenas quando o limite de tempo de uso estiver ativo (> 0)
+            if (ttl > 0) {
+                claims.put("exp", now + ttl);
+                Map<String, Object> header = new LinkedHashMap<>();
+                header.put("alg", "dir+HS256");
+                header.put("enc", "A256GCM");
+                header.put("typ", "JWE+JWT");
+                this.activeBearerToken = "Bearer " + buildEncryptedSignedToken(header, claims);
+                this.activeClaims = claims;
+            }
 
             return claims;
         } catch (UnauthorizedSessionException e) {
@@ -237,7 +245,10 @@ public class JwtJweTokenService {
         } catch (Exception e) {
             revokeSession();
             triggerSessionExpired();
-            throw new UnauthorizedSessionException("Falha na validação criptográfica do Token JWE", e);
+            String msg = AppDiagnostics.formatError("ERR-AUTH-VALIDATE-11",
+                    "Falha na validação criptográfica ou leitura do Token JWE", e);
+            AppDiagnostics.logError("ERR-AUTH-VALIDATE-11", msg, e);
+            throw new UnauthorizedSessionException(msg, e);
         }
     }
 
@@ -263,10 +274,13 @@ public class JwtJweTokenService {
     }
 
     public synchronized String getFormattedExpiration() {
-        if (activeClaims == null || !activeClaims.containsKey("exp")) {
+        if (activeClaims == null) {
             return "Expirado";
         }
-        long exp = ((Number) activeClaims.get("exp")).longValue();
+        long exp = ((Number) activeClaims.getOrDefault("exp", 0L)).longValue();
+        if (this.sessionTtlSeconds <= 0 || exp <= 0) {
+            return "Sem expiração (até fechar o programa)";
+        }
         return Instant.ofEpochSecond(exp)
                 .atZone(ZoneId.systemDefault())
                 .format(DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm:ss"));
@@ -276,9 +290,13 @@ public class JwtJweTokenService {
         if (activeBearerToken == null || activeClaims == null) {
             return false;
         }
+        long ttl = this.sessionTtlSeconds;
+        if (ttl <= 0) {
+            return true;
+        }
         long now = Instant.now().getEpochSecond();
         long exp = ((Number) activeClaims.getOrDefault("exp", 0L)).longValue();
-        return now <= exp;
+        return exp <= 0 || now <= exp;
     }
 
     public synchronized void revokeSession() {
@@ -288,14 +306,14 @@ public class JwtJweTokenService {
 
     public void setSessionTtlMinutes(int minutes) {
         if (minutes <= 0) {
-            this.sessionTtlSeconds = 12 * 3600; // 12 horas ("Nunca" durante o expediente)
+            this.sessionTtlSeconds = 0L; // Desativado: mantém logado até fechar o programa
         } else {
             this.sessionTtlSeconds = minutes * 60L;
         }
     }
 
     public int getSessionTtlMinutes() {
-        return (int) (this.sessionTtlSeconds / 60L);
+        return this.sessionTtlSeconds <= 0 ? 0 : (int) (this.sessionTtlSeconds / 60L);
     }
 
     public void setOnSessionExpiredCallback(Runnable callback) {

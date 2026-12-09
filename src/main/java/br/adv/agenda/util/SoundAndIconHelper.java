@@ -4,8 +4,6 @@ import javafx.scene.image.Image;
 import javafx.stage.Stage;
 import javazoom.jl.player.Player;
 
-import javax.imageio.ImageIO;
-import java.awt.Taskbar;
 import java.io.BufferedInputStream;
 import java.io.File;
 import java.io.FileInputStream;
@@ -14,7 +12,8 @@ import java.io.InputStream;
 /**
  * Utilitário responsável por:
  * 1. Tocar o som de notificação MP3 (dragon-studio-new-notification-3-398649.mp3) em thread assíncrona.
- * 2. Aplicar o ícone de identidade visual do software (Balança da Justiça) na Barra de Tarefas do Windows e em todas as janelas.
+ * 2. Aplicar o ícone de identidade visual do software (Balança da Justiça) em todas as janelas JavaFX
+ *    sem inicializar a fila de eventos Win32 do AWT (evitando conflito de HWND com o Glass do JavaFX).
  */
 public final class SoundAndIconHelper {
 
@@ -23,7 +22,6 @@ public final class SoundAndIconHelper {
     private static final String CLASSPATH_ICON = "/icons/app_icon.png";
 
     private static Image cachedFxIcon;
-    private static boolean awtTaskbarInitialized = false;
 
     private SoundAndIconHelper() {}
 
@@ -49,17 +47,13 @@ public final class SoundAndIconHelper {
                 }
             } catch (Exception ignored) {
             }
-            try {
-                java.awt.Toolkit.getDefaultToolkit().beep();
-            } catch (Throwable ignored) {
-            }
         }, "AgendaAdv-Notification-Audio");
         audioThread.setDaemon(true);
         audioThread.start();
     }
 
     /**
-     * Aplica o ícone oficial do AgendaAdv na janela JavaFX e na Barra de Tarefas do sistema operacional.
+     * Aplica o ícone oficial do AgendaAdv na janela JavaFX.
      */
     public static void applyAppIcon(Stage stage) {
         if (stage == null) {
@@ -77,23 +71,6 @@ public final class SoundAndIconHelper {
                 stage.getIcons().add(cachedFxIcon);
             }
         } catch (Exception ignored) {
-        }
-
-        if (!awtTaskbarInitialized) {
-            awtTaskbarInitialized = true;
-            try {
-                if (Taskbar.isTaskbarSupported()) {
-                    Taskbar taskbar = Taskbar.getTaskbar();
-                    if (taskbar.isSupported(Taskbar.Feature.ICON_IMAGE)) {
-                        try (InputStream is = SoundAndIconHelper.class.getResourceAsStream(CLASSPATH_ICON)) {
-                            if (is != null) {
-                                taskbar.setIconImage(ImageIO.read(is));
-                            }
-                        }
-                    }
-                }
-            } catch (Throwable ignored) {
-            }
         }
     }
 }

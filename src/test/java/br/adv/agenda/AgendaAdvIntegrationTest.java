@@ -12,6 +12,7 @@ import br.adv.agenda.service.BackupService;
 import br.adv.agenda.service.ClienteService;
 import br.adv.agenda.service.ExcelService;
 import br.adv.agenda.service.UpdateService;
+import br.adv.agenda.util.AppDiagnostics;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -52,12 +53,18 @@ public class AgendaAdvIntegrationTest {
             }
         });
 
-        // 1. Sem token ativo, qualquer chamada deve falhar no Interceptor
-        assertThrows(UnauthorizedSessionException.class, clienteService::listarTodos);
+        // 1. Sem token ativo, qualquer chamada deve falhar no Interceptor com código denominado [ERR-AUTH-MISSING-06]
+        UnauthorizedSessionException unauthEx = assertThrows(UnauthorizedSessionException.class, clienteService::listarTodos);
+        assertTrue(unauthEx.getMessage().contains("[ERR-AUTH-MISSING-06]"),
+                "A mensagem de exceção deve conter o código denominado [ERR-AUTH-MISSING-06]");
 
-        // 2. Senha correta configurada emite Token Criptografado JWE/JWT
+        // 2. Senha correta configurada emite Token Criptografado JWE/JWT sem expiração por inatividade
+        assertEquals(0, tokenService.getSessionTtlMinutes(),
+                "O limite de tempo de uso/inatividade deve vir desativado (0) por padrão");
         String bearer = tokenService.authenticateAndIssueToken(AppSecretsConfig.getAccessPassword());
         assertNotNull(bearer);
+        assertTrue(tokenService.isSessionActive());
+        assertTrue(tokenService.getFormattedExpiration().contains("Sem expiração"));
 
         // 3. Verifica se a coluna padrão "Observações" (Texto) foi criada automaticamente
         List<ColunaDinamica> cols = clienteService.listarColunasDinamicas();
@@ -115,5 +122,63 @@ public class AgendaAdvIntegrationTest {
         assertTrue(UpdateService.isNewerVersion("1.0.0", "1.0.1"));
         assertTrue(UpdateService.isNewerVersion("1.0.0", "v1.1.0"));
         assertFalse(UpdateService.isNewerVersion("1.0.0", "1.0.0"));
+
+        // 9. Testa inspeção inteligente de score de atividade do banco e importação/preservação de banco existente
+        DatabaseManager.DbInspection editedInspection = DatabaseManager.inspectDatabase(dbFile, AppSecretsConfig.getDbMasterPassword());
+        assertTrue(editedInspection.validEncryptedDb());
+        assertTrue(editedInspection.blueCount() >= 1);
+        assertTrue(editedInspection.avisosCount() >= 1);
+        assertTrue(editedInspection.activityScore() > 0);
+
+        Path freshSeedDb = tempDir.resolve("fresh_seed.db");
+        DatabaseManager freshManager = new DatabaseManager(freshSeedDb);
+        new ClienteService(freshManager, crypto, tokenService, excelService);
+        DatabaseManager.DbInspection freshInspection = DatabaseManager.inspectDatabase(freshSeedDb, AppSecretsConfig.getDbMasterPassword());
+        assertTrue(freshInspection.validEncryptedDb());
+        assertEquals(0L, freshInspection.activityScore());
+        assertTrue(editedInspection.activityScore() > freshInspection.activityScore(),
+                "O banco com edições do cliente deve sempre ter score maior que o banco seed recém-criado");
+
+        DatabaseManager.DbInspection imported = freshManager.importExternalDatabase(dbFile, bkpDir);
+        assertTrue(imported.validEncryptedDb());
+        assertEquals(editedInspection.blueCount(), imported.blueCount());
+
+        // 10. Testa formatação de erro denominado com causa raiz no AppDiagnostics
+        Exception rootCause = new SQLException("SQLITE_BUSY: database file is locked");
+        IllegalStateException wrapped = AppDiagnostics.illegalState(
+                "ERR-CLI-UPDATE-06", "Erro ao atualizar dados do cliente ID #1", rootCause);
+        assertTrue(wrapped.getMessage().contains("[ERR-CLI-UPDATE-06]"));
+        assertTrue(wrapped.getMessage().contains("SQLITE_BUSY: database file is locked"));
+    }
+
+    @Test
+    void testSessionStaysLoggedInUntilProgramClosedOrRevoked() {
+        JwtJweTokenService tokenService = new JwtJweTokenService();
+
+        assertEquals(0, tokenService.getSessionTtlMinutes());
+        assertFalse(tokenService.isSessionActive());
+
+        tokenService.authenticateAndIssueToken(AppSecretsConfig.getAccessPassword());
+        assertTrue(tokenService.isSessionActive());
+        assertEquals("Sem expiração (até fechar o programa)", tokenService.getFormattedExpiration());
+
+        // Mesmo após múltiplas validações de escopo, a sessão permanece ativa sem expiração
+        var claims = tokenService.validateRequestToken(JwtJweTokenService.SCOPE_READ);
+        assertEquals(0L, ((Number) claims.get("exp")).longValue());
+        assertTrue(tokenService.isSessionActive());
+
+        // Garantir que chamar setSessionTtlMinutes(0) mantém desativado (0)
+        tokenService.setSessionTtlMinutes(0);
+        assertEquals(0, tokenService.getSessionTtlMinutes());
+        assertDoesNotThrow(() -> tokenService.validateRequestToken(JwtJweTokenService.SCOPE_WRITE));
+
+        // Ao fechar o programa (revokeSession), a sessão é encerrada
+        tokenService.revokeSession();
+        assertFalse(tokenService.isSessionActive());
+        UnauthorizedSessionException ex = assertThrows(
+                UnauthorizedSessionException.class,
+                () -> tokenService.validateRequestToken(JwtJweTokenService.SCOPE_READ)
+        );
+        assertTrue(ex.getMessage().contains("[ERR-AUTH-MISSING-06]"));
     }
 }

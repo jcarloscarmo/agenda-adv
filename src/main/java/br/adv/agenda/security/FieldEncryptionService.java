@@ -1,5 +1,7 @@
 package br.adv.agenda.security;
 
+import br.adv.agenda.util.AppDiagnostics;
+
 import javax.crypto.Cipher;
 import javax.crypto.Mac;
 import javax.crypto.SecretKey;
@@ -49,7 +51,8 @@ public class FieldEncryptionService {
             byte[] hmacBytes = factory.generateSecret(hmacSpec).getEncoded();
             this.hmacKey = new SecretKeySpec(hmacBytes, "HmacSHA256");
         } catch (Exception e) {
-            throw new IllegalStateException("Falha ao inicializar motor criptográfico AES-256-GCM", e);
+            throw AppDiagnostics.illegalState("ERR-CRYPTO-INIT-01",
+                    "Falha ao inicializar motor criptográfico AES-256-GCM / PBKDF2WithHmacSHA512", e);
         }
     }
 
@@ -78,7 +81,8 @@ public class FieldEncryptionService {
 
             return PREFIX + Base64.getEncoder().encodeToString(buffer.array());
         } catch (Exception e) {
-            throw new IllegalStateException("Erro ao criptografar campo sensível com AES-256-GCM", e);
+            throw AppDiagnostics.illegalState("ERR-CRYPTO-ENC-02",
+                    "Erro ao criptografar campo sensível com AES-256-GCM", e);
         }
     }
 
@@ -109,7 +113,8 @@ public class FieldEncryptionService {
             byte[] plainBytes = cipher.doFinal(cipherText);
             return new String(plainBytes, StandardCharsets.UTF_8);
         } catch (Exception e) {
-            throw new SecurityException("Falha na verificação de integridade/descriptografia AES-256-GCM do dado", e);
+            throw AppDiagnostics.securityError("ERR-CRYPTO-DEC-03",
+                    "Falha na verificação de integridade (Tag GCM 128-bit) ou descriptografia AES-256-GCM do campo", e);
         }
     }
 
@@ -131,7 +136,8 @@ public class FieldEncryptionService {
             buffer.put(cipherText);
             return buffer.array();
         } catch (Exception e) {
-            throw new IllegalStateException("Erro ao criptografar bytes de backup", e);
+            throw AppDiagnostics.illegalState("ERR-CRYPTO-BYTES-04",
+                    "Erro ao criptografar array de bytes de backup com AES-256-GCM", e);
         }
     }
 
@@ -148,7 +154,8 @@ public class FieldEncryptionService {
             byte[] rawHmac = mac.doFinal(value.trim().getBytes(StandardCharsets.UTF_8));
             return HexFormat.of().formatHex(rawHmac);
         } catch (Exception e) {
-            throw new IllegalStateException("Erro ao calcular Blind Index HMAC-SHA256", e);
+            throw AppDiagnostics.illegalState("ERR-CRYPTO-HMAC-05",
+                    "Erro ao calcular assinatura/Blind Index HMAC-SHA256", e);
         }
     }
 
